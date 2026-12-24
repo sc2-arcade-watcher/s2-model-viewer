@@ -1,0 +1,234 @@
+// The 3D view: one engine, one model at a time, and the state the controls show.
+// Knows nothing of where a model comes from beyond the Source it is given.
+
+import { reactive, shallowReactive } from 'vue';
+import { defaultSequence } from './catalog';
+
+/** What to show, and how the names it uses become URLs. */
+export interface Source {
+    kind: 'game' | 'local';
+    /** The path the engine loads it under. */
+    path: string;
+    animations: string[];
+    resolve(name: string): string | null;
+    /** Portraits are made to be seen through their own camera. */
+    portrait?: boolean;
+}
+
+export const BACKGROUNDS = [
+    { label: 'Dark', color: '#0a1428' },
+    { label: 'Black', color: '#000000' },
+    { label: 'Grey', color: '#3a3a3a' },
+    { label: 'Light', color: '#c8d0dc' },
+    { label: 'Green', color: '#00b140' },
+];
+
+/** Longest a new model waits for its textures before it replaces the old one. */
+const REVEAL_MS = 400;
+/** The engine turns 0.02 radians per pixel of drag. */
+const ORBIT_STEP_PX = 13;
+
+/** The engine's loop modes: a one-shot such as Death repeats, or stops at its end. */
+const REPEAT_ALL = 0;
+const AS_AUTHORED = 2;
+
+export type Problem = '' | 'no-webgpu' | 'no-textures' | 'engine';
+
+// The engine is served beside the app rather than bundled: it is a WASM build
+// output of the engine's packages/whiteout-js-viewer.
+const ENGINE_URL = '/whiteout-js-viewer/index.js';
+
+export interface TeamColour { name: string; css: string }
+
+export function createStage() {
+    const state = reactive({
+        ready: false,
+        problem: '' as Problem,
+        loading: false,
+        failed: false,
+        sequences: [] as string[],
+        sequence: -1,
+        playing: !matchMedia('(prefers-reduced-motion: reduce)').matches,
+        loop: true,
+        speed: 1,
+        team: 0,
+        background: BACKGROUNDS[0]!.color,
+        grid: true,
+        cameras: [] as string[],
+        camera: -1,
+        /** Textures nothing could supply, by the name the model uses. */
+        missing: [] as string[],
+        teamColours: [] as TeamColour[],
+    });
+    // The engine is plain JS with no types of its own.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    type Any = any;
+    const live = shallowReactive({ viewer: null as Any, instance: null as Any });
+    let source: Source | null = null;
+    let request = 0;
+
+    async function init(canvas: HTMLCanvasElement) {
+        const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+        if (!adapter) { state.problem = 'no-webgpu'; return; }
+        // Without these the engine starts and then draws every texture wrong.
+        // https://developer.mozilla.org/en-US/docs/Web/API/GPUSupportedFeatures
+        if (!adapter.features.has('texture-compression-bc')) { state.problem = 'no-textures'; return; }
+        try {
+            const engine = await import(/* @vite-ignore */ ENGINE_URL);
+            const viewer = new engine.WhiteoutViewer(canvas, { engineAssets: false, modelCache: 'default' });
+            viewer.setPathSolver((name: string) => source?.resolve(name) ?? null);
+            viewer.cascUrl = (name: string) => source?.resolve(name) ?? null;
+            viewer.cascDirectUrl = () => null;
+            await viewer.init();
+            viewer.setFetchHooks({ missing });
+            state.teamColours = engine.TEAM_COLORS.map((c: number[], i: number) =>
+                ({ name: engine.TEAM_COLOR_NAMES[i], css: `rgb(${c.join(' ')})` }));
+            live.viewer = viewer;
+            releaseWhenPutAway(viewer);
+            setBackground(state.background);
+            setGrid(state.grid);
+            state.ready = true;
+        } catch (e) {
+            console.error(e);
+            state.problem = 'engine';
+        }
+    }
+
+    /**
+     * A browser keeps a page it leaves, for the Back button. With the engine
+     * still alive in it, the next pages took over ten seconds to start theirs
+     * (Chrome, Linux). So stop it on the way out, and start over on return.
+     * https://developer.mozilla.org/en-US/docs/Web/API/PageTransitionEvent/persisted
+     */
+    function releaseWhenPutAway(viewer: Any) {
+        addEventListener('pagehide', (e) => {
+            if (e.persisted) viewer.dispose();
+        });
+        addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
+    }
+
+    function missing(name: string) {
+        if (/\.(dds|tga|png)$/i.test(name) && !state.missing.includes(name)) state.missing.push(name);
+    }
+
+    /** Replace the model on screen. The old one stays until the new one is ready. */
+    async function show(next: Source, animation = '') {
+        if (!live.viewer) return;
+        const mine = ++request;
+        // The two kinds can use one texture name for different files, and the
+        // engine keeps a texture while any model on screen uses its name.
+        if (source && source.kind !== next.kind) remove();
+        source = next;
+        state.loading = true;
+        state.failed = false;
+        state.missing = [];
+        try {
+            const model = await live.viewer.load(next.path, null, { animations: next.animations });
+            const instance = model._instances[0];
+            instance.hide();
+            await texturesOrTimeout();
+            // Something else was picked while this one was loading.
+            if (mine !== request) { instance.detach(); return; }
+            instance.show();
+            remove();
+            live.instance = instance;
+            adopt(animation, next.portrait === true);
+        } catch (e) {
+            if (mine !== request) return;
+            console.error(e);
+            remove();
+            state.failed = true;
+        } finally {
+            if (mine === request) state.loading = false;
+        }
+    }
+
+    async function texturesOrTimeout() {
+        const end = performance.now() + REVEAL_MS;
+        while (performance.now() < end) {
+            const { wanted, loaded } = live.viewer.assetCounts();
+            if (loaded >= wanted) return;
+            await new Promise(requestAnimationFrame);
+        }
+    }
+
+    function adopt(animation: string, portrait: boolean) {
+        const it = live.instance;
+        state.sequences = it.getSequences();
+        it.setTeamColor(state.team);
+        it.setSequenceLoopMode(state.loop ? REPEAT_ALL : AS_AUTHORED);
+        const named = state.sequences.indexOf(animation);
+        state.sequence = state.sequences.length ? (named >= 0 ? named : defaultSequence(state.sequences)) : -1;
+        if (state.sequence >= 0) it.setSequence(state.sequence);
+        applySpeed();
+        state.cameras = it.getCameraPresets().map((c: Any) => (typeof c === 'string' ? c : c.name));
+        setCamera(portrait && state.cameras.length ? 0 : -1);
+    }
+
+    function remove() {
+        live.instance?.detach();
+        live.instance = null;
+        state.sequences = [];
+        state.sequence = -1;
+        state.cameras = [];
+    }
+
+    /** Leave the stage empty, dropping any load under way. */
+    function clear() {
+        request++;
+        state.loading = state.failed = false;
+        state.missing = [];
+        if (live.viewer) remove();
+    }
+
+    function applySpeed() {
+        if (live.instance) live.instance.timeScale = state.playing ? state.speed : 0;
+    }
+    function play(index: number) {
+        if (!live.instance || !state.sequences[index]) return;
+        if (index === state.sequence) live.instance.restartSequence();
+        else live.instance.setSequence(index);
+        state.sequence = index;
+        frame(true);
+        state.playing = true;
+        applySpeed();
+    }
+    function setPlaying(on: boolean) { state.playing = on; applySpeed(); }
+    function setSpeed(speed: number) { state.speed = speed; applySpeed(); }
+    function setLoop(on: boolean) {
+        state.loop = on;
+        live.instance?.setSequenceLoopMode(on ? REPEAT_ALL : AS_AUTHORED);
+        // Turned back on after the animation stopped at its end.
+        if (on) live.instance?.restartSequence();
+    }
+    function setTeam(id: number) { state.team = id; live.instance?.setTeamColor(id); }
+    function setBackground(color: string) {
+        state.background = color;
+        const n = Number.parseInt(color.slice(1), 16);
+        live.viewer?.setBackground(n >> 16, (n >> 8) & 255, n & 255);
+    }
+    function setGrid(on: boolean) { state.grid = on; live.viewer?.setShowGrid(on); }
+    /** One of the model's own cameras, or -1 for the free one, fitted to it. */
+    function setCamera(index: number) {
+        state.camera = index;
+        if (!live.instance) return;
+        live.instance.activateCameraPreset(index);
+        if (index < 0) frame();
+    }
+    /** Fit the model, with room for what it is playing. `follow` spares a view the visitor has changed. */
+    function frame(follow = false) {
+        const rest = state.sequences.length ? defaultSequence(state.sequences) : -1;
+        live.viewer.fitCamera(live.instance, { rest, sequence: state.sequence, follow });
+    }
+    function fit() { setCamera(-1); }
+    function zoom(steps: number) { live.viewer?.zoomBy(steps * 60); }
+    function orbit(x: number, y: number) { live.viewer?.rotateBy(x * ORBIT_STEP_PX, y * ORBIT_STEP_PX); }
+    /** Ask again for everything still missing, after more files were added. */
+    function retry() { state.missing = []; live.viewer?.retryUnloadedAssets(); }
+
+    return {
+        state, init, show, clear, play, setPlaying, setSpeed, setLoop, setTeam, setBackground, setGrid,
+        setCamera, fit, zoom, orbit, retry,
+    };
+}
+export type Stage = ReturnType<typeof createStage>;

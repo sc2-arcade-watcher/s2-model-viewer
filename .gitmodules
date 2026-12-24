@@ -1,0 +1,4 @@
+[submodule "engine"]
+	path = engine
+	url = https://github.com/sc2-arcade-watcher/WhiteoutFlakes.git
+	branch = s2-viewer

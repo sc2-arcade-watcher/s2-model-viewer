@@ -1,0 +1,52 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 3, "minor": 25 },
+    "configurePresets": [
+        {
+            "name": "base",
+            "hidden": true,
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/${presetName}",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "S2MV_ENGINE_DIR": "$env{S2MV_ENGINE_DIR}",
+                "WDX_BUILD_VIEWER": "OFF",
+                "WDX_ENABLE_TRACY": "OFF",
+                "WDX_ENABLE_IMGUI": "OFF",
+                "WDX_BUILD_WC3_SHADERS": "OFF",
+                "WDX_BUILD_WC3_DEBUG_SHADERS": "OFF",
+                "WDX_USE_PREBUILT_SHADERS": "ON"
+            }
+        },
+        {
+            "name": "unit",
+            "displayName": "Server tests only, without the engine",
+            "inherits": "base",
+            "cacheVariables": { "S2MV_BUILD_SERVER": "OFF" }
+        },
+        {
+            "name": "server",
+            "displayName": "Server and its tests",
+            "inherits": "base",
+            "cacheVariables": {
+                "CMAKE_DISABLE_FIND_PACKAGE_Vulkan": "ON",
+                "WHITEOUT_ENABLE_CURL_HTTP": "OFF"
+            }
+        },
+        {
+            "name": "web",
+            "displayName": "Browser engine (needs EMSDK)",
+            "inherits": "base",
+            "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake"
+        }
+    ],
+    "buildPresets": [
+        { "name": "unit", "configurePreset": "unit" },
+        { "name": "server", "configurePreset": "server" },
+        { "name": "web", "configurePreset": "web" }
+    ],
+    "testPresets": [
+        { "name": "unit", "configurePreset": "unit", "output": { "outputOnFailure": true } },
+        { "name": "server", "configurePreset": "server", "output": { "outputOnFailure": true } }
+    ]
+}
