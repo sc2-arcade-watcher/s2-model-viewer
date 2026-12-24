@@ -12,7 +12,8 @@ Web app for browsing StarCraft II's models in 3D, or opening your own `.m3`, `.m
 | --- | --- |
 | `app/` | The page: Vue 3, Vite, Tailwind 4 |
 | `server/` | `wf_sc2_server`: reads a StarCraft II install, serves its files, a model index and the page (C++, Crow) |
-| `engine/` | Submodule: our WhiteoutFlakes fork, branch `s2-viewer`. The server links it; its `packages/whiteout-js-viewer` is the browser engine |
+| `engine/` | Submodule: [WhiteoutFlakes](https://github.com/FernandoS27/WhiteoutFlakes). The server links it; its `packages/whiteout-js-viewer` is the browser engine |
+| `patches/` | Our changes to the engine, applied by CMake |
 
 ## Set up
 
@@ -42,8 +43,20 @@ terminates HTTPS in front of it should add `Strict-Transport-Security`.
 
 ## Change the engine
 
-Set `S2MV_ENGINE_DIR` in `local.env` to a WhiteoutFlakes checkout to build against it instead of the pin. When the change
-is pushed to the fork, move the pin: `git -C engine fetch && git -C engine checkout <commit>`, then commit `engine`.
+`engine/` is a plain commit of [WhiteoutFlakes](https://github.com/FernandoS27/WhiteoutFlakes). CMake puts `patches/*.patch` on
+it when it configures, in order of their names, and stops if one does not fit. Do not edit `engine/` itself.
+
+To change a patch, work in a checkout of your own, and set `S2MV_ENGINE_DIR` in `local.env` to build against it:
+
+```sh
+git clone https://github.com/FernandoS27/WhiteoutFlakes.git && cd WhiteoutFlakes
+git checkout -b s2mv <the commit engine/ is on> && git am <this repository>/patches/*.patch
+# edit, commit, then:
+git format-patch --zero-commit -N -o <this repository>/patches <the commit engine/ is on>
+```
+
+To move the pin, rebase that branch, write the patches again, then
+`cmake -P cmake/engine-patches.cmake && git -C engine fetch && git -C engine checkout <commit>`, and commit both.
 
 The server uses engine headers that are not public API (the `#include`s at the top of `server/sc2_server.cpp`), so a new
 pin can break its build.

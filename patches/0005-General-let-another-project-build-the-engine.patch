@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Thu, 24 Dec 2026 08:25:28 +0100
+Subject: [PATCH] General: let another project build the engine
+
+WDX_BUILD_VIEWER=OFF leaves out the standalone viewer, which needs
+Vulkan. The web package finds its licence and shaders from any host.
+---
+ CMakeLists.txt                             | 9 ++++++---
+ README.md                                  | 1 +
+ packages/whiteout-js-viewer/CMakeLists.txt | 6 +++---
+ 3 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 907c475c..1e3a0c6a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2089,7 +2089,10 @@ endif()
+ # UI surface at all. The entire block is gated on `NOT EMSCRIPTEN` (no
+ # native windowing/audio/UI in the web build); the closing `endif()` sits
+ # just before the Linux AppImage section.
+-if(NOT EMSCRIPTEN)
++option(WDX_BUILD_VIEWER
++    "Build the standalone viewer and the tools beside it. OFF for a host that only links the engine."
++    ON)
++if(NOT EMSCRIPTEN AND WDX_BUILD_VIEWER)
+ 
+ if(NOT WDX_ENABLE_IMGUI)
+     message(FATAL_ERROR
+@@ -3980,7 +3983,7 @@ set(WDX_LICENSE_FILES
+ # (no special XDG lookup needed). The .desktop file + icon get installed to
+ # AppDir/usr/share/{applications,icons/hicolor/256x256/apps}.
+ # ============================================================================
+-if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
++if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND WDX_BUILD_VIEWER)
+     include(GNUInstallDirs)
+ 
+     install(TARGETS WhiteoutFlakesStandalone
+@@ -4063,7 +4066,7 @@ endif()
+ # install_name_tool / hand-copy from the LunarG SDK) since it depends on
+ # the runner's SDK install path. The CMake side just builds the skeleton.
+ # ============================================================================
+-if(APPLE)
++if(APPLE AND WDX_BUILD_VIEWER)
+     # Mark the executable as a macOS bundle. CMake then arranges the build
+     # output as `WhiteoutFlakes.app/Contents/MacOS/WhiteoutFlakes` directly
+     # (no manual mkdir / mv needed).
+diff --git a/README.md b/README.md
+index c3024d3c..0161b846 100644
+--- a/README.md
++++ b/README.md
+@@ -315,6 +315,7 @@ python tools/web_viewer/serve_nocache.py 8080   # then open http://localhost:808
+ | `WDX_BUILD_MAX_PLUGIN` | `OFF` | Build the 3ds Max plugin (Windows; needs `-DMAX_VERSION=<year>`). |
+ | `WDX_BUILD_C_BINDINGS` | `OFF` | Build `whiteoutflakes_native`, the C ABI for language bindings. |
+ | `WDX_BUILD_C_STATIC` | `OFF` | Also build its static library (needs `WDX_BUILD_C_BINDINGS`). |
++| `WDX_BUILD_VIEWER` | `ON` | Build the standalone viewer and the tools beside it; `OFF` when only linking the engine. |
+ | `WDX_BUILD_CASC_SERVER` | `OFF` | Build `wf_casc_server`, a local stand-in for Hive's CASC mirror. |
+ | `WDX_BUILD_TESTS` | `OFF` | Build the Catch2 unit tests under `tests/`. |
+ 
+diff --git a/packages/whiteout-js-viewer/CMakeLists.txt b/packages/whiteout-js-viewer/CMakeLists.txt
+index e80c5ff7..05a7414f 100644
+--- a/packages/whiteout-js-viewer/CMakeLists.txt
++++ b/packages/whiteout-js-viewer/CMakeLists.txt
+@@ -82,7 +82,7 @@ endforeach()
+ 
+ # Stage the top-level LICENSE into the package — npm publish reads it
+ # from the publish-tarball root to populate the package's listing page.
+-configure_file("${CMAKE_SOURCE_DIR}/LICENSE"
++configure_file("${WhiteoutFlakes_SOURCE_DIR}/LICENSE"
+                "${_wf_pkg_dir}/LICENSE" COPYONLY)
+ 
+ # Expose the publish-ready dir to parent scope so the demo CMakeLists
+@@ -95,10 +95,10 @@ set(WF_WEB_PACKAGE_DIR "${_wf_pkg_dir}" PARENT_SCOPE)
+ # import.meta.url, so the layout below (./shaders/webgpu/... inside the
+ # package) is what the JS fetches, and what an `npm install` consumer
+ # gets without any extra wiring.
+-if(EXISTS "${CMAKE_SOURCE_DIR}/prebuilt/shaders/webgpu")
++if(EXISTS "${WhiteoutFlakes_SOURCE_DIR}/prebuilt/shaders/webgpu")
+     add_custom_command(TARGET wf_web POST_BUILD
+         COMMAND ${CMAKE_COMMAND} -E copy_directory
+-            "${CMAKE_SOURCE_DIR}/prebuilt/shaders/webgpu"
++            "${WhiteoutFlakes_SOURCE_DIR}/prebuilt/shaders/webgpu"
+             "${_wf_pkg_dir}/shaders/webgpu"
+         COMMENT "Staging prebuilt WGSL .bls bundles into whiteout-js-viewer/shaders/webgpu"
+     )
+-- 
+2.56.1
+

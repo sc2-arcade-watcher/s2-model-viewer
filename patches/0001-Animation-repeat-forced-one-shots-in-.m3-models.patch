@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Wed, 23 Dec 2026 21:59:05 +0100
+Subject: [PATCH] Animation: repeat forced one-shots in .m3 models
+
+A one-shot forced to loop wrapped its frame time but not its elapsed
+clock, which is the one .m3 samples, so it played once and froze.
+---
+ src/renderer/animation/clip_playlist.cpp |  4 +++-
+ tests/clip_playlist_test.cpp             | 21 +++++++++++++++++++++
+ 2 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/src/renderer/animation/clip_playlist.cpp b/src/renderer/animation/clip_playlist.cpp
+index 33feca69..a1126b7d 100644
+--- a/src/renderer/animation/clip_playlist.cpp
++++ b/src/renderer/animation/clip_playlist.cpp
+@@ -513,7 +513,9 @@ void ClipPlaylist::Advance(i32 nowMs, std::span<const SequenceInfo> seqs, bool f
+         }
+ 
+         p.frameMs = w.frameMs;
+-        p.elapsedMs = unwrapped < 0 ? 0 : unwrapped;
++        // A one-shot forced to repeat starts over each cycle. Left unwrapped it
++        // would run past its last key, where formats sampling this clock hold.
++        p.elapsedMs = nonLooping && forceLoop ? w.frameMs - seq.startMs : (std::max)(unwrapped, 0);
+         emit();
+ 
+         // With no primary play the newest one reports the time, so a purely
+diff --git a/tests/clip_playlist_test.cpp b/tests/clip_playlist_test.cpp
+index 7ee11d87..9eb3db13 100644
+--- a/tests/clip_playlist_test.cpp
++++ b/tests/clip_playlist_test.cpp
+@@ -1215,3 +1215,24 @@ TEST_CASE("CutToSequence cuts under a blending policy, once", "[clip_playlist][t
+     pl.Advance(700, seqs, false);
+     REQUIRE(pl.Clips().size() == 2);
+ }
++
++// `.m3` samples `elapsedMs`, not the wrapped frame time: with only the latter
++// repeating, a forced one-shot played once and froze on its last key.
++TEST_CASE("A one-shot forced to loop restarts its elapsed clock", "[clip_playlist]") {
++    const std::vector<SequenceInfo> seqs = {Seq("Attack", 1000, 1800, /*nonLooping*/ true)};
++    ClipPlaylist pl;
++    pl.SetActiveSequence(0);
++    pl.Advance(0, seqs, true);
++    pl.Advance(1700, seqs, true);
++    REQUIRE(pl.Clips().size() == 1);
++    REQUIRE(pl.PrimaryTimeMs() == 1100);
++    REQUIRE(pl.Clips()[0].elapsedMs == 100);
++
++    // An authored loop keeps the unwrapped clock its tracks wrap for themselves.
++    const std::vector<SequenceInfo> looping = {Seq("Stand", 0, 800)};
++    ClipPlaylist authored;
++    authored.SetActiveSequence(0);
++    authored.Advance(0, looping, true);
++    authored.Advance(1700, looping, true);
++    REQUIRE(authored.Clips()[0].elapsedMs == 1700);
++}
+-- 
+2.56.1
+

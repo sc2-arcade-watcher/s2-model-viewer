@@ -1,0 +1,880 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Wed, 23 Dec 2026 21:59:05 +0100
+Subject: [PATCH] WebViewer: load StarCraft II models with their animations
+
+An .m3 does not name its .m3a files and the web provider cannot list
+any, so the host passes them in. Also fits the camera to a model and
+restarts a sequence.
+---
+ include/whiteout/flakes/actor_view.h          |  10 ++
+ include/whiteout/flakes/model_source.h        |  40 +++---
+ include/whiteout/flakes/views.h               |  13 ++
+ packages/whiteout-js-viewer/README.md         |   3 +-
+ .../whiteout-js-viewer/native/exports.txt     |   4 +
+ .../whiteout-js-viewer/native/wf_actor.cpp    |  24 +++-
+ .../whiteout-js-viewer/native/wf_camera.cpp   |  41 ++++++
+ .../whiteout-js-viewer/native/wf_web_api.cpp  |   7 +-
+ .../native/wf_web_internal.h                  |   2 +
+ packages/whiteout-js-viewer/wf-asset-pump.js  |   4 +-
+ packages/whiteout-js-viewer/wf-instance.js    |  17 ++-
+ packages/whiteout-js-viewer/wf-viewer.js      | 120 +++++++++++++-----
+ src/public_api/renderer_api.cpp               |  44 +++++++
+ src/renderer/model/model_instance.h           |   5 +
+ src/renderer/model/model_loader.cpp           |   1 +
+ .../profiles/sc2_heroes/sc2_model_catalog.cpp |  13 +-
+ .../profiles/sc2_heroes/sc2_model_catalog.h   |  11 ++
+ tests/sc2_model_catalog_test.cpp              |  35 +++++
+ 18 files changed, 342 insertions(+), 52 deletions(-)
+
+diff --git a/include/whiteout/flakes/actor_view.h b/include/whiteout/flakes/actor_view.h
+index 01240d9b..22aca637 100644
+--- a/include/whiteout/flakes/actor_view.h
++++ b/include/whiteout/flakes/actor_view.h
+@@ -71,6 +71,13 @@ public:
+     ///        @ref EvaluateAndApply.
+     void SetRoleExternal();
+ 
++    /// @brief The model's extent as drawn at the origin, for camera framing:
++    ///        its mesh in bind pose, or the bounds it declares when it has no
++    ///        mesh. An animation can reach outside it. Returns `false` when
++    ///        there is neither.
++    /// @bind skip — out-parameter pair, a shape the emitters don't marshal.
++    bool ModelBounds(Vector3f& outMin, Vector3f& outMax) const;
++
+     /// @brief World-space AABB of this actor's live corn-effect particles.
+     ///
+     /// A standalone `.pkb` / `.pkfx` has no mesh, so it has no static extent
+@@ -91,6 +98,9 @@ public:
+     std::vector<SequenceInfo> Sequences() const;
+     i32 ActiveSequenceIndex() const;
+     void SetActiveSequence(i32);
++    /// @brief Start the active sequence over, even one that has ended.
++    ///        @ref SetActiveSequence does nothing when the index is unchanged.
++    void RestartSequence();
+     i32 AnimationTimeMs() const;
+     void SetAnimationTimeMs(i32);
+     /// @brief The clock the actor's global sequences loop on: time since it
+diff --git a/include/whiteout/flakes/model_source.h b/include/whiteout/flakes/model_source.h
+index 4ba41715..47350366 100644
+--- a/include/whiteout/flakes/model_source.h
++++ b/include/whiteout/flakes/model_source.h
+@@ -51,6 +51,28 @@ struct ModelBounds {
+     bool valid = false;
+ };
+ 
++/// @brief The box around every mesh's vertices in bind pose. Not valid for a
++///        model with none.
++inline ModelBounds MeshBounds(const std::vector<MeshData>& meshes) {
++    ModelBounds b;
++    for (const MeshData& mesh : meshes) {
++        for (const Vector3f& p : mesh.positions) {
++            if (!b.valid) {
++                b.min = b.max = p;
++                b.valid = true;
++                continue;
++            }
++            b.min.x = (p.x < b.min.x) ? p.x : b.min.x;
++            b.min.y = (p.y < b.min.y) ? p.y : b.min.y;
++            b.min.z = (p.z < b.min.z) ? p.z : b.min.z;
++            b.max.x = (p.x > b.max.x) ? p.x : b.max.x;
++            b.max.y = (p.y > b.max.y) ? p.y : b.max.y;
++            b.max.z = (p.z > b.max.z) ? p.z : b.max.z;
++        }
++    }
++    return b;
++}
++
+ struct ModelData {
+     std::vector<MeshData> meshes;
+     std::vector<TextureData> textures;
+@@ -267,23 +289,7 @@ public:
+     /// sequence extents bound the model as it actually *moves*, which is a
+     /// bigger and more useful box than the bind pose.
+     virtual ModelBounds GetBounds() {
+-        ModelBounds b;
+-        for (const MeshData& mesh : GetMeshes()) {
+-            for (const Vector3f& p : mesh.positions) {
+-                if (!b.valid) {
+-                    b.min = b.max = p;
+-                    b.valid = true;
+-                    continue;
+-                }
+-                b.min.x = (p.x < b.min.x) ? p.x : b.min.x;
+-                b.min.y = (p.y < b.min.y) ? p.y : b.min.y;
+-                b.min.z = (p.z < b.min.z) ? p.z : b.min.z;
+-                b.max.x = (p.x > b.max.x) ? p.x : b.max.x;
+-                b.max.y = (p.y > b.max.y) ? p.y : b.max.y;
+-                b.max.z = (p.z > b.max.z) ? p.z : b.max.z;
+-            }
+-        }
+-        return b;
++        return MeshBounds(GetMeshes());
+     }
+ 
+     /// @brief The box a camera frames the model by while @p sequence plays (an
+diff --git a/include/whiteout/flakes/views.h b/include/whiteout/flakes/views.h
+index 73be3ef8..ca7717b5 100644
+--- a/include/whiteout/flakes/views.h
++++ b/include/whiteout/flakes/views.h
+@@ -244,6 +244,9 @@ public:
+     void SetPitch(f32);
+     void SetYaw(f32);
+     void SetDistance(f32);
++    /// @brief Let the camera go further out than usual, until `Reset`. Move
++    ///        the far plane to match with @ref SetClip.
++    void SetMaxDistance(f32);
+     void SetTarget(f32 x, f32 y, f32 z);
+     /// @brief Apply a mouse-drag rotation (orbital mode).
+     void Rotate(i32 dx, i32 dy);
+@@ -384,6 +387,16 @@ public:
+     /// @bind skip — `ContentRef` holds a `std::string`, a value-parameter
+     ///              shape neither emitter marshals.
+     ActorHandle SpawnUnitFromRef(const ContentRef& ref);
++    /// @brief Name the external animation files (`.m3a`) a StarCraft II model
++    ///        uses, before spawning it.
++    ///
++    /// For a host whose content provider cannot list files: the engine
++    /// otherwise finds them in the game's own catalog. Applies to later spawns
++    /// of exactly @p modelPath. No effect in a build without `.m3` support.
++    /// @param files Paths the content provider can read, in catalog order.
++    /// @bind skip — `std::vector<std::string>` is not a parameter shape the
++    ///              emitters marshal.
++    void SetModelAnimations(const std::string& modelPath, const std::vector<std::string>& files);
+     /// @brief Spawn an actor from a custom @ref IModelSource.
+     /// @param source            Implementation that produces the static
+     ///                          snapshot and per-frame animation.
+diff --git a/packages/whiteout-js-viewer/README.md b/packages/whiteout-js-viewer/README.md
+index 889085c9..50d9fc20 100644
+--- a/packages/whiteout-js-viewer/README.md
++++ b/packages/whiteout-js-viewer/README.md
+@@ -96,7 +96,8 @@ array of candidates, tried in order until one answers.
+ **Viewer** — `init` · `load` · `loadModel` · `setPathSolver` · `setBackground` ·
+ `setHdMode` / `setForceHd` · `setLightingMode` · `setShowGrid` ·
+ `setShadowsEnabled` · `setBloomEnabled` · `setAoEnabled` · `setDebugView` ·
+-`setTimeOfDay` · `setDayNightAnimate` · `setIblMode` · `resetCamera` · `zoomBy` ·
++`setTimeOfDay` · `setDayNightAnimate` · `setIblMode` · `resetCamera` · `fitCamera` ·
++`rotateBy` · `assetCounts` · `zoomBy` ·
+ `zoomScale` · `clearSplats` · `retryUnloadedAssets` · `getFps` · `toBlob` ·
+ `dispose`
+ 
+diff --git a/packages/whiteout-js-viewer/native/exports.txt b/packages/whiteout-js-viewer/native/exports.txt
+index 5db3d88d..af7a4d60 100644
+--- a/packages/whiteout-js-viewer/native/exports.txt
++++ b/packages/whiteout-js-viewer/native/exports.txt
+@@ -27,7 +27,10 @@ _wf_camera_zoom
+ _wf_camera_reset
+ _wf_camera_zoom_scale
+ _wf_camera_frame_effect
++_wf_camera_fit
+ _wf_set_pe1_base
++_wf_set_event_data_enabled
++_wf_set_model_animations
+ _wf_spawn_unit
+ _wf_spawn_effect
+ _wf_clear_all
+@@ -35,6 +38,7 @@ _wf_clear_splats
+ _wf_actor_destroy
+ _wf_actor_set_transform
+ _wf_actor_set_sequence
++_wf_actor_restart_sequence
+ _wf_actor_set_loop_mode
+ _wf_actor_set_team_color
+ _wf_actor_set_playback_speed
+diff --git a/packages/whiteout-js-viewer/native/wf_actor.cpp b/packages/whiteout-js-viewer/native/wf_actor.cpp
+index 344a5647..18495eb1 100644
+--- a/packages/whiteout-js-viewer/native/wf_actor.cpp
++++ b/packages/whiteout-js-viewer/native/wf_actor.cpp
+@@ -6,7 +6,9 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <filesystem>
++#include <sstream>
+ #include <string>
++#include <vector>
+ 
+ using wf_web::WfRenderer;
+ 
+@@ -33,6 +35,18 @@ void wf_set_pe1_base(WfRenderer* h, const char* basePath) {
+     h->renderer.Scene().SetPE1BasePath(std::filesystem::path(basePath));
+ }
+ 
++// The `.m3a` files a StarCraft II model uses, newline-separated and already in
++// the provider. The engine cannot find them itself here: that takes listing the
++// game's data files. Call before wf_spawn_unit with the same path.
++void wf_set_model_animations(WfRenderer* h, const char* modelPath, const char* files) {
++    if (!h || !modelPath || !files) return;
++    std::vector<std::string> list;
++    std::istringstream in(files);
++    for (std::string line; std::getline(in, line);)
++        if (!line.empty()) list.push_back(line);
++    h->renderer.Loader().SetModelAnimations(modelPath, list);
++}
++
+ uint32_t wf_spawn_unit(WfRenderer* h, const char* mdxPath) {
+     if (!h || !mdxPath) return 0;
+     // Child-model + PE1 templates load via FrameTicker's per-frame
+@@ -86,6 +100,13 @@ void wf_actor_set_sequence(WfRenderer* h, uint32_t actor, int seqIdx) {
+     if (av.IsValid()) av.SetActiveSequence(seqIdx);
+ }
+ 
++// Play the current sequence from its start; setting it again is ignored.
++void wf_actor_restart_sequence(WfRenderer* h, uint32_t actor) {
++    if (!h) return;
++    auto av = h->renderer.Actor(actor);
++    if (av.IsValid()) av.RestartSequence();
++}
++
+ // 0=SD, 1=HD. JS forwards into wf_set_render_mode after spawn.
+ int wf_actor_preferred_render_mode(WfRenderer* h, uint32_t actor) {
+     if (!h) return 0;
+@@ -104,7 +125,8 @@ int wf_actor_debug_family(WfRenderer* h, uint32_t actor) {
+     return av.DebugFamily() == whiteout::flakes::DebugViewFamily::Pbr ? 1 : 0;
+ }
+ 
+-// mode 0 → ignoreNonLooping=true (clamp at last frame); 1/2 both loop.
++// mode 0 → every sequence repeats, even one authored to play once; 1/2 → as
++// authored, so a one-shot holds its last frame.
+ void wf_actor_set_loop_mode(WfRenderer* h, uint32_t actor, int mode) {
+     if (!h) return;
+     auto av = h->renderer.Actor(actor);
+diff --git a/packages/whiteout-js-viewer/native/wf_camera.cpp b/packages/whiteout-js-viewer/native/wf_camera.cpp
+index e430fcdb..62db949f 100644
+--- a/packages/whiteout-js-viewer/native/wf_camera.cpp
++++ b/packages/whiteout-js-viewer/native/wf_camera.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "wf_web_internal.h"
+ 
++#include <algorithm>
++#include <cmath>
+ #include <cstdint>
+ 
+ using wf_web::WfRenderer;
+@@ -39,6 +41,45 @@ void wf_camera_reset(WfRenderer* h) {
+     h->renderer.Camera().Reset();
+ }
+ 
++// Frame the whole model for a canvas of this aspect, from a three-quarter view:
++// head-on, a building reads as flat.
++// Fits the bounding sphere, so nothing is cropped however the model is then
++// orbited, plus some room for it to move in. Returns 0, leaving the camera alone, for a model with no extent.
++int wf_camera_fit(WfRenderer* h, uint32_t actor, float aspect) {
++    if (!h || !(aspect > 0.0f)) return 0;
++    auto av = h->renderer.Actor(actor);
++    whiteout::flakes::Vector3f lo{}, hi{};
++    if (!av.IsValid() || !av.ModelBounds(lo, hi)) return 0;
++
++    const float dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
++    const float radius = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
++    if (!(radius > 0.0f) || !std::isfinite(radius)) return 0;
++
++    // Half angles as Camera::ProjectionRH derives them from the diagonal one;
++    // the narrower is what crops.
++    using whiteout::flakes::CameraView;
++    const float halfV = 0.5f * CameraView::kDefaultFovDiagonal / std::sqrt(1.0f + aspect * aspect);
++    const float halfAngle = (std::min)(halfV, std::atan(aspect * std::tan(halfV)));
++
++    h->cameraPresetActor = 0;
++    h->cameraPresetIdx   = -1;
++    auto cam = h->renderer.Camera();
++    cam.Reset();
++    // Rotate works in drag pixels of 0.02 rad: 30 degrees around, and up to
++    // about 20 from the default 17.
++    cam.Rotate(-26, 3);
++    cam.SetTarget((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
++    const float distance = 1.15f * radius / std::sin(halfAngle);
++    // Skyboxes and cinematic sets are up to thousands of times a unit's size.
++    // Room to zoom out to twice the fit, and depth to still see all of it.
++    if (2.0f * distance + radius > CameraView::kDefaultFarZ) {
++        cam.SetMaxDistance(2.0f * distance);
++        cam.SetClip((std::max)(CameraView::kDefaultNearZ, distance * 1e-3f), 2.0f * distance + 2.0f * radius);
++    }
++    cam.SetDistance(distance);
++    return 1;
++}
++
+ // Frame the orbital camera on a standalone effect's LIVE particle cloud.
+ // A `.pkb` has no mesh, so there is nothing to frame until the sim has
+ // actually emitted; returns 0 while the cloud is still empty and the host
+diff --git a/packages/whiteout-js-viewer/native/wf_web_api.cpp b/packages/whiteout-js-viewer/native/wf_web_api.cpp
+index 3fe68919..2e485595 100644
+--- a/packages/whiteout-js-viewer/native/wf_web_api.cpp
++++ b/packages/whiteout-js-viewer/native/wf_web_api.cpp
+@@ -148,7 +148,7 @@ void wf_tick(WfRenderer* h, float dtSeconds) {
+     if (cp) cp->Pump();
+     // Throttle event-data retries to ~2 Hz — running per-frame floods
+     // the log with "X.slk: not found" while JS catches up.
+-    if (cp) {
++    if (cp && h->eventData) {
+         // Skip the retry once all tables populated — force=true
+         // bypasses the early-out and re-clears+parses every 30 frames.
+         const bool allLoaded =
+@@ -168,6 +168,11 @@ void wf_tick(WfRenderer* h, float dtSeconds) {
+     wf_web::UpdateAnimatedCameraPreset(h);
+ }
+ 
++// Whether to keep looking for Warcraft III's event tables (splats, sounds).
++void wf_set_event_data_enabled(WfRenderer* h, int on) {
++    if (h) h->eventData = on != 0;
++}
++
+ void wf_render(WfRenderer* h) {
+     if (!h || !h->inited) return;
+     auto pipeline = h->renderer.Pipeline();
+diff --git a/packages/whiteout-js-viewer/native/wf_web_internal.h b/packages/whiteout-js-viewer/native/wf_web_internal.h
+index 90b191de..c9a8b081 100644
+--- a/packages/whiteout-js-viewer/native/wf_web_internal.h
++++ b/packages/whiteout-js-viewer/native/wf_web_internal.h
+@@ -24,6 +24,8 @@ struct WfRenderer {
+     struct AssetNeed { int kind; int subKind; std::string path; };
+     std::vector<AssetNeed> lastNeeds;
+     bool inited = false;
++    // Off for a host with no Warcraft III content, whose tables never arrive.
++    bool eventData = true;
+     // LoadEventDataFiles retry throttle (see wf_tick).
+     std::uint32_t eventDataRetryTick = 0;
+     // Mirrors desktop viewer's activeCameraPresetIdx_ + animator pair.
+diff --git a/packages/whiteout-js-viewer/wf-asset-pump.js b/packages/whiteout-js-viewer/wf-asset-pump.js
+index 12f2f99c..57904160 100644
+--- a/packages/whiteout-js-viewer/wf-asset-pump.js
++++ b/packages/whiteout-js-viewer/wf-asset-pump.js
+@@ -169,7 +169,9 @@ async function fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath) {
+ export async function fetchAndApplyAsset(viewer, pathSolver, kind, subKind, relPath) {
+     if (viewer._onFetchStart) viewer._onFetchStart(relPath);
+     try {
+-        return await fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath);
++        const outcome = await fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath);
++        if (outcome === FETCH_FAILED && viewer._onFetchMissing) viewer._onFetchMissing(relPath);
++        return outcome;
+     } finally {
+         if (viewer._onFetchEnd) viewer._onFetchEnd(relPath);
+     }
+diff --git a/packages/whiteout-js-viewer/wf-instance.js b/packages/whiteout-js-viewer/wf-instance.js
+index 8d21975c..8a7cc94b 100644
+--- a/packages/whiteout-js-viewer/wf-instance.js
++++ b/packages/whiteout-js-viewer/wf-instance.js
+@@ -149,6 +149,12 @@ export class Instance {
+         this._M._wf_actor_set_sequence(this._vh, this._handle, idx | 0);
+         return this;
+     }
++    // From the start again, including one that has ended.
++    restartSequence() {
++        if (this._handle) this._M._wf_actor_restart_sequence(this._vh, this._handle);
++        return this;
++    }
++    // 0 repeats every sequence; 1 and 2 play a one-shot once, as authored.
+     setSequenceLoopMode(mode) {
+         if (this._handle) this._M._wf_actor_set_loop_mode(this._vh, this._handle, mode | 0);
+         return this;
+@@ -249,6 +255,13 @@ export class Instance {
+ // hosts don't branch: it just spawns through wf_spawn_effect, and keys on
+ // its full path rather than a basename because nothing pre-pushed its
+ // bytes into the provider — the AssetManager fetches it by path.
++// The provider key a model spawns under. An `.m3` keeps its whole path: several
++// StarCraft II mods and maps ship different models under one file name.
++export function spawnKey(src) {
++    const path = String(src).replaceAll('\\', '/');
++    return path.toLowerCase().endsWith('.m3') ? path : path.split('/').pop();
++}
++
+ export class Model {
+     constructor(viewer, src) {
+         this._viewer = viewer;
+@@ -256,13 +269,15 @@ export class Model {
+         this.isEffect = isEffectPath(src);
+         this._mdxKey = this.isEffect
+             ? String(src).replaceAll('\\\\', '/')
+-            : String(src).split(/[\\/]/).pop();
++            : spawnKey(src);
+         this._instances = [];
+         this.loaded = false;
+         this.error = null;
+         this._loadPromise = null;
+     }
+ 
++    // TODO: fails for an `.m3`. Its template is not cached and load() has
++    // evicted the bytes, so a second spawn finds nothing to parse.
+     addInstance() {
+         if (!this.loaded) throw new Error('Model.addInstance() before load resolved');
+         const M = this._viewer._module;
+diff --git a/packages/whiteout-js-viewer/wf-viewer.js b/packages/whiteout-js-viewer/wf-viewer.js
+index 4718b14c..89fe0221 100644
+--- a/packages/whiteout-js-viewer/wf-viewer.js
++++ b/packages/whiteout-js-viewer/wf-viewer.js
+@@ -2,7 +2,7 @@
+ // asset fetch pump; WASM owns the renderer and AssetManager. API mirrors
+ // mdx-m3-viewer's shape so host pages can swap backends.
+ 
+-import { Instance, Model, Scene, TEAM_COLORS, TEAM_COLOR_NAMES,
++import { Instance, Model, Scene, spawnKey, TEAM_COLORS, TEAM_COLOR_NAMES,
+          EFFECT_EXTENSIONS, isEffectPath,
+          MODEL_EXTENSIONS, isModelPath } from './wf-instance.js';
+ import { pumpAssetNeeds, retryFailedAssets } from './wf-asset-pump.js';
+@@ -151,6 +151,12 @@ export class WhiteoutViewer {
+         // (see `setForceHd` / `_reconcileRenderMode`). Bootstrap in HD so
+         // the very first load fetches HD deps.
+         this._forceHd = options.forceHd === true;
++        // `options.engineAssets: false` skips Warcraft III's shared files
++        // (day/night rig, IBL probes, event tables), which only it uses.
++        this._engineAssets = options.engineAssets !== false;
++        // `options.modelCache`: fetch cache mode for model files. 'default'
++        // suits a server whose URLs are versioned.
++        this._modelCache = options.modelCache || 'no-store';
+         this.hdMode = this._forceHd;
+         // The game of the model being read, 'wc3' or 'sc2': Hive's mirror
+         // looks a path up in that game's files. Set by each load() from the
+@@ -223,7 +229,8 @@ export class WhiteoutViewer {
+         // wf_init reads them via ReadFile.
+         trace('prefetching BLS shader bundles…');
+         await prefetchShaders(this);
+-        await prefetchEngineAssets(this);
++        if (this._engineAssets) await prefetchEngineAssets(this);
++        else this._module._wf_set_event_data_enabled(this._handle, 0);
+         trace('assets prefetched (' +
+               this._module._wf_provider_count(this._handle) + ' files in provider)');
+ 
+@@ -419,8 +426,10 @@ export class WhiteoutViewer {
+     // surfaces after load(). Returns one URL or a fallback chain.
+     setPathSolver(solver) { this._lazySolver = solver; }
+ 
+-    // Per-dep progress hooks — start when queued, end when resolved.
+-    setFetchHooks({ start, end } = {}) {
++    // Per-dep progress hooks — start when queued, end when resolved, missing
++    // when no candidate URL had it (again on each later retry that fails).
++    setFetchHooks({ start, end, missing } = {}) {
++        this._onFetchMissing = typeof missing === 'function' ? missing : null;
+         this._onFetchStart = typeof start === 'function' ? start : null;
+         this._onFetchEnd   = typeof end   === 'function' ? end   : null;
+     }
+@@ -541,8 +550,9 @@ export class WhiteoutViewer {
+     // mdx-m3-viewer-shape load. `src` is opaque; the solver returns its
+     // URL (and the URL of every dep). With none passed, the one from
+     // setPathSolver() is used; with neither, deps resolve relative to
+-    // `src`'s directory.
+-    async load(src, pathSolver = null) {
++    // `src`'s directory. `animations` lists the `.m3a` files a StarCraft II
++    // model uses; the model itself does not name them.
++    async load(src, pathSolver = null, { animations = null } = {}) {
+         if (!this._handle) throw new Error('viewer not initialised');
+ 
+         // A relative fallback left by an earlier load points at that model's
+@@ -578,7 +588,7 @@ export class WhiteoutViewer {
+         const model = new Model(this, src);
+         if (!this._models) this._models = [];
+         this._models.push(model);
+-        model._loadPromise = this._loadInternal(src, pathSolver, model);
++        model._loadPromise = this._loadInternal(src, pathSolver, model, animations);
+         await model._loadPromise;
+         return model;
+     }
+@@ -601,8 +611,29 @@ export class WhiteoutViewer {
+     }
+ 
+     resetCamera() {
++        // Back to the fitted view once a host has asked for one.
++        if (this.fitCamera(this._fitted)) return;
+         if (this._handle) this._module._wf_camera_reset(this._handle);
+     }
++    // Turn the camera as a drag of this many pixels would.
++    rotateBy(dx, dy) {
++        if (this._handle) this._module._wf_camera_rotate(this._handle, dx | 0, dy | 0);
++    }
++    // How many assets the scene wants, and how many have arrived.
++    assetCounts() {
++        if (!this._handle) return { wanted: 0, loaded: 0 };
++        const stat = (i) => this._module._wf_assets_stat(this._handle, i);
++        return { wanted: stat(0), loaded: stat(1) };
++    }
++    // Frame all of `instance` in the canvas, from the default angle. False
++    // when the model carries no size to fit, which leaves the camera alone.
++    // From then on resetCamera() and a double-click return to this view.
++    fitCamera(instance) {
++        if (!this._handle || !instance || !instance._handle) return false;
++        this._fitted = instance;
++        const aspect = this.canvas.width / Math.max(1, this.canvas.height);
++        return this._module._wf_camera_fit(this._handle, instance._handle, aspect) === 1;
++    }
+     // Wheel-equivalent zoom in detent steps; positive pulls the camera in.
+     // For on-screen +/- buttons, where there is no wheel to listen to.
+     zoomBy(steps) {
+@@ -642,7 +673,7 @@ export class WhiteoutViewer {
+ 
+     // ---- model load internals -----------------------------------------
+ 
+-    async _loadInternal(src, pathSolver, model) {
++    async _loadInternal(src, pathSolver, model, animations) {
+         const log = (s) => console.log('[wf]', s);
+         // Stamps every need this load queues. The asset pump dispatches
+         // the highest generation first, so switching models mid-fetch
+@@ -651,10 +682,10 @@ export class WhiteoutViewer {
+         this._loadGeneration = (this._loadGeneration || 0) + 1;
+         // Drain any deferred cleanup before spawning.
+         this._module._wf_tick(this._handle, 0);
+-        return this._loadInternalImpl(src, pathSolver, model, log);
++        return this._loadInternalImpl(src, pathSolver, model, log, animations);
+     }
+ 
+-    async _loadInternalImpl(src, pathSolver, model, log) {
++    async _loadInternalImpl(src, pathSolver, model, log, animations) {
+         if (isEffectPath(src)) return this._loadEffectImpl(src, pathSolver, model, log);
+         const M = this._module;
+ 
+@@ -676,25 +707,12 @@ export class WhiteoutViewer {
+         // object URL → Hive direct → /casc-contents/), same as the asset pump.
+         // A directory pick resolves to a chain, so a bare fetch(chain) would
+         // stringify the array into a bogus URL and 404 — try each in order.
+-        let mdxCands = await Promise.resolve(pathSolver(src));
++        const mdxCands = await Promise.resolve(pathSolver(src));
+         if (!mdxCands) throw new Error('pathSolver returned no URL for src: ' + src);
+-        if (!Array.isArray(mdxCands)) mdxCands = [mdxCands];
+-        let mdxBytes = null;
+-        let mdxFrom = '';
+-        for (const url of mdxCands) {
+-            if (!url) continue;
+-            log('load: fetching model ' + url);
+-            try {
+-                const r = await fetch(url, { cache: 'no-store' });
+-                if (!r.ok) continue;
+-                mdxBytes = new Uint8Array(await r.arrayBuffer());
+-                mdxFrom = r.url || url;
+-                break;
+-            } catch (_) { /* try next candidate */ }
+-        }
++        log('load: fetching model ' + src);
++        const mdxBytes = await this._fetchFirst(mdxCands);
+         if (!mdxBytes) throw new Error('fetch model failed for all candidates: ' + src);
+-        log('load: fetched model ' + mdxFrom);
+-        const mdxKey = String(src).split(/[\\/]/).pop();
++        const mdxKey = spawnKey(src);
+         this._putBytes(mdxKey, mdxBytes);
+ 
+         // A World of Warcraft `.m2` is not self-contained the way an MDX/M3 is:
+@@ -706,6 +724,9 @@ export class WhiteoutViewer {
+         if (mdxKey.toLowerCase().endsWith('.m2'))
+             await this._prefetchM2Skins(mdxKey, pathSolver, log);
+ 
++        const staged = animations
++            ? await this._stageAnimations(mdxKey, animations, pathSolver) : [];
++
+         // PE1 emitter-child-MDX search base. Informational for Hive solvers.
+         const srcDir = String(src).substring(0, String(src).lastIndexOf('/') + 1);
+         if (srcDir) this._setPe1Base(srcDir.replace(/^\.?\/?/, ''));
+@@ -722,6 +743,7 @@ export class WhiteoutViewer {
+             // After the reconcile, not before: a respawn re-enters SpawnUnit
+             // and would need them back if the template cache had dropped it.
+             M._wf_provider_evict(this._handle, keyPtr);
++            for (const path of staged) this._evict(path);
+         } finally {
+             M._free(keyPtr);
+         }
+@@ -905,6 +927,46 @@ export class WhiteoutViewer {
+     // system requests (relative to the model, which in the browser has no
+     // directory component). Legion+ models name skins by fileDataID in SFID and
+     // need a listfile the browser cannot resolve — those still won't render.
++    // Bytes from the first candidate URL that answers, or null.
++    async _fetchFirst(candidates) {
++        for (const url of [candidates].flat()) {
++            if (!url) continue;
++            try {
++                const r = await fetch(url, { cache: this._modelCache });
++                if (r.ok) return new Uint8Array(await r.arrayBuffer());
++            } catch (_) { /* try next candidate */ }
++        }
++        return null;
++    }
++    // Put a model's `.m3a` files in the provider and name them to the engine,
++    // which reads them synchronously while spawning. Returns the staged paths.
++    // One that cannot be fetched costs its own sequences, not the model.
++    async _stageAnimations(modelKey, animations, pathSolver) {
++        const fetched = await Promise.all(animations.map(async (path) => ({
++            path, bytes: await this._fetchFirst(await pathSolver(path)),
++        })));
++        const staged = [];
++        for (const { path, bytes } of fetched) {
++            if (!bytes) { console.warn('[wf] animation file missing: ' + path); continue; }
++            this._putBytes(path, bytes);
++            staged.push(path);
++        }
++        const M = this._module;
++        const keyPtr = this._cstr(modelKey);
++        const listPtr = this._cstr(staged.join('\n'));
++        try {
++            M._wf_set_model_animations(this._handle, keyPtr, listPtr);
++        } finally {
++            M._free(keyPtr);
++            M._free(listPtr);
++        }
++        return staged;
++    }
++    _evict(path) {
++        const ptr = this._cstr(path);
++        this._module._wf_provider_evict(this._handle, ptr);
++        this._module._free(ptr);
++    }
+     async _prefetchM2Skins(mdxKey, pathSolver, log) {
+         const dot = mdxKey.lastIndexOf('.');
+         const stem = dot >= 0 ? mdxKey.slice(0, dot) : mdxKey;
+@@ -1081,7 +1143,7 @@ export class WhiteoutViewer {
+         }, { passive: false });
+ 
+         c.addEventListener('dblclick', () => {
+-            if (this._handle) this._module._wf_camera_reset(this._handle);
++            this.resetCamera();
+         });
+         // Double-tap resets too — a touchscreen synthesises dblclick only
+         // erratically, and it's the one recovery gesture worth having when
+@@ -1090,7 +1152,7 @@ export class WhiteoutViewer {
+             if (e.pointerType === 'mouse' || pointers.size) return;
+             const now = e.timeStamp || performance.now();
+             if (now - lastTapMs < 300 && this._handle) {
+-                this._module._wf_camera_reset(this._handle);
++                this.resetCamera();
+                 lastTapMs = 0;
+             } else {
+                 lastTapMs = now;
+diff --git a/src/public_api/renderer_api.cpp b/src/public_api/renderer_api.cpp
+index 3096ea94..6c089cca 100644
+--- a/src/public_api/renderer_api.cpp
++++ b/src/public_api/renderer_api.cpp
+@@ -33,6 +33,11 @@
+ #include "renderer/render_settings.h"
+ #include "renderer/scene_manager.h"
+ #include "renderer/shadow/shadow_service.h"
++#if WDX_ENABLE_M3
++#include "renderer/profiles/sc2_heroes/sc2_model_catalog.h"
++#endif
++
++#include <algorithm>
+ 
+ namespace whiteout::flakes {
+ 
+@@ -300,6 +305,9 @@ void CameraView::SetYaw(f32 y) {
+ void CameraView::SetDistance(f32 d) {
+     Cam(impl_, cam_).SetDistance(d);
+ }
++void CameraView::SetMaxDistance(f32 d) {
++    Cam(impl_, cam_).SetMaxDistance(d);
++}
+ void CameraView::SetTarget(f32 x, f32 y, f32 z) {
+     Cam(impl_, cam_).SetTarget(x, y, z);
+ }
+@@ -435,6 +443,16 @@ ActorHandle LoaderView::SpawnUnitFromRef(const ContentRef& ref) {
+     return a ? a->handle : 0;
+ }
+ 
++void LoaderView::SetModelAnimations(const std::string& modelPath,
++                                    const std::vector<std::string>& files) {
++#if WDX_ENABLE_M3
++    Svc(impl_).Loader().Sc2Catalog().SetHostAnimations(ContentRef::FromPath(modelPath), files);
++#else
++    (void)modelPath;
++    (void)files;
++#endif
++}
++
+ ActorHandle LoaderView::SpawnEffect(const std::string& path) {
+     auto source = std::make_shared<renderer::model::CornEffectSource>(path);
+ #if WDX_ENABLE_D2R
+@@ -707,6 +725,28 @@ DebugViewFamily ActorView::DebugFamily() const {
+     return Svc(impl_).DebugFamilyOf(handle_);
+ }
+ 
++bool ActorView::ModelBounds(Vector3f& outMin, Vector3f& outMax) const {
++    auto* a = FindActor(impl_, handle_);
++    if (!a)
++        return false;
++    const auto& bounds = a->meshBounds.valid ? a->meshBounds : a->bounds;
++    if (!bounds.valid)
++        return false;
++    Vector3f lo = bounds.min, hi = bounds.max;
++    // Same conversion as tools/common's FrameCameraToModel: a signed axis
++    // permutation can swap which corner is the minimum.
++    if (a->sourceSpace != kDefaultCoordSpace) {
++        const Vector3f p = CoordinateSystem::ToDefault(a->sourceSpace, lo);
++        const Vector3f q = CoordinateSystem::ToDefault(a->sourceSpace, hi);
++        lo = {(std::min)(p.x, q.x), (std::min)(p.y, q.y), (std::min)(p.z, q.z)};
++        hi = {(std::max)(p.x, q.x), (std::max)(p.y, q.y), (std::max)(p.z, q.z)};
++    }
++    const f32 s = a->worldScale > 0.0f ? a->worldScale : 1.0f;
++    outMin = {lo.x * s, lo.y * s, lo.z * s};
++    outMax = {hi.x * s, hi.y * s, hi.z * s};
++    return true;
++}
++
+ bool ActorView::EffectBounds(i32 emitterId, Vector3f& outMin, Vector3f& outMax) const {
+     // Reads the ACTIVE scene's corn service, so a multi-scene host must
+     // publish the effect's scene before asking.
+@@ -778,6 +818,10 @@ void ActorView::SetActiveSequence(i32 i) {
+     if (auto* a = FindActor(impl_, handle_))
+         a->animation.SetActiveSequenceIndex(i);
+ }
++void ActorView::RestartSequence() {
++    if (auto* a = FindActor(impl_, handle_))
++        a->animation.Playlist().Restart(a->cursor.actorTimeMs);
++}
+ i32 ActorView::AnimationTimeMs() const {
+     auto* a = FindActor(impl_, handle_);
+     return a ? a->animation.TimeMs() : 0;
+diff --git a/src/renderer/model/model_instance.h b/src/renderer/model/model_instance.h
+index ecd2b015..5e5fb1d9 100644
+--- a/src/renderer/model/model_instance.h
++++ b/src/renderer/model/model_instance.h
+@@ -133,6 +133,11 @@ struct Actor {
+     // than trusting a degenerate one.
+     ModelBounds bounds;
+ 
++    // The box around the vertices alone. `bounds` may cover every animation a
++    // model has — for StarCraft II that includes its death, which can be
++    // several times the size of the model standing still.
++    ModelBounds meshBounds;
++
+     // Which shading model draws this actor's surfaces, when it is not the one
+     // the active profile selects. `None` means "ask the profile", which is
+     // every Warcraft III actor.
+diff --git a/src/renderer/model/model_loader.cpp b/src/renderer/model/model_loader.cpp
+index a600832f..e58a81d9 100644
+--- a/src/renderer/model/model_loader.cpp
++++ b/src/renderer/model/model_loader.cpp
+@@ -3158,6 +3158,7 @@ Actor* ModelLoader::SpawnUnitFromData(const std::shared_ptr<IModelSource>& sourc
+     // template, so it takes them from the same Build() snapshot.
+     actor->bounds = data.bounds;
+     actor->events.Reset(data.eventObjects, data.globalSequences);
++    actor->meshBounds = MeshBounds(data.meshes);
+     // Only `.m3` and `.app` carry cloth, and both spawn here — the template
+     // path never sees a source with a soft-body solver behind it.
+     for (const auto& c : data.clothOverlays) {
+diff --git a/src/renderer/profiles/sc2_heroes/sc2_model_catalog.cpp b/src/renderer/profiles/sc2_heroes/sc2_model_catalog.cpp
+index ab90280c..206be64d 100644
+--- a/src/renderer/profiles/sc2_heroes/sc2_model_catalog.cpp
++++ b/src/renderer/profiles/sc2_heroes/sc2_model_catalog.cpp
+@@ -311,10 +311,17 @@ void Sc2ModelCatalog::SetContentProvider(io::IContentProvider* provider) {
+ void Sc2ModelCatalog::Clear() {
+     byModel_.clear();
+     events_.reset();
++    hostAnimations_.clear();
+     loaded_ = false;
+     cache_.clear();
+ }
+ 
++void Sc2ModelCatalog::SetHostAnimations(const ContentRef& modelRef,
++                                        std::vector<std::string> files) {
++    if (modelRef.IsPath() && !modelRef.path.empty())
++        hostAnimations_[Normalize(modelRef.path)] = std::move(files);
++}
++
+ bool Sc2ModelCatalog::Prewarm(io::ProgressMonitor* progress) {
+     return Build(progress);
+ }
+@@ -559,6 +566,8 @@ const std::vector<std::string>& Sc2ModelCatalog::AnimationsFor(const ContentRef&
+     if (!modelRef.IsPath() || modelRef.path.empty())
+         return kNone;
+     const std::string norm = Normalize(modelRef.path);
++    if (const auto it = hostAnimations_.find(norm); it != hostAnimations_.end())
++        return it->second;
+     const std::string_view tail = AssetTail(norm);
+     if (!tail.empty()) {
+         const auto it = byModel_.find(std::string(tail));
+@@ -578,7 +587,9 @@ usize Sc2ModelCatalog::Apply(io::M3ModelAdapter& adapter, const ContentRef& mode
+         return 0;
+     // A host that never prewarmed still gets the right answer, just on this
+     // thread. Cheap on the second model: Build sets loaded_ before it works.
+-    Build(nullptr);
++    // Not needed at all for a model the host has already answered for.
++    if (!hostAnimations_.contains(Normalize(modelRef.path)))
++        Build(nullptr);
+ 
+     const std::vector<std::string>& wanted = AnimationsFor(modelRef);
+     if (wanted.empty())
+diff --git a/src/renderer/profiles/sc2_heroes/sc2_model_catalog.h b/src/renderer/profiles/sc2_heroes/sc2_model_catalog.h
+index d02e1096..3709f9e5 100644
+--- a/src/renderer/profiles/sc2_heroes/sc2_model_catalog.h
++++ b/src/renderer/profiles/sc2_heroes/sc2_model_catalog.h
+@@ -138,6 +138,15 @@ public:
+     ///         rejects a repeat by label).
+     usize Apply(io::M3ModelAdapter& adapter, const ContentRef& modelRef);
+ 
++    /// @brief State @p modelRef's animation files instead of deriving them.
++    ///
++    /// For a host whose provider cannot list files and so has no GameData to
++    /// build from — the web viewer, which gets the answer from its server.
++    /// Consulted before the index, for this exact path only; an empty list
++    /// means the model has none. Outlives a provider change: it is the host's
++    /// statement, not something read from an install.
++    void SetHostAnimations(const ContentRef& modelRef, std::vector<std::string> files);
++
+     /// @brief The animation files @p modelRef names, in catalog order, for a
+     ///        host that wants to show or undo what Apply did.
+     ///
+@@ -183,6 +192,8 @@ private:
+     std::string installKey_;
+     Index byModel_;
+     std::shared_ptr<const Sc2EventData> events_;
++    /// What SetHostAnimations was told, keyed on the whole normalised path.
++    Index hostAnimations_;
+     bool loaded_ = false;
+     /// Indexes already built, newest first. Small and fixed: a session reaches
+     /// two of these (the host's provider and the Storage Explorer's), and the
+diff --git a/tests/sc2_model_catalog_test.cpp b/tests/sc2_model_catalog_test.cpp
+index 21114fa9..f4fc416b 100644
+--- a/tests/sc2_model_catalog_test.cpp
++++ b/tests/sc2_model_catalog_test.cpp
+@@ -15,6 +15,7 @@
+ #include <catch2/catch_test_macros.hpp>
+ 
+ #include "io/file_content_provider.h"
++#include "io/m3/m3_model_adapter.h"
+ #include "renderer/profiles/sc2_heroes/sc2_model_catalog.h"
+ #include "whiteout/flakes/content_provider.h"
+ #include "whiteout/flakes/content_ref.h"
+@@ -28,6 +29,7 @@
+ using whiteout::flakes::ContentRef;
+ using whiteout::flakes::ProductId;
+ using whiteout::flakes::io::FileContentProvider;
++using whiteout::flakes::io::M3ModelAdapter;
+ using whiteout::flakes::renderer::profiles::sc2_heroes::Sc2ModelCatalog;
+ using whiteout::u8;
+ 
+@@ -227,6 +229,39 @@ TEST_CASE("A catalog with no GameData in it is a normal state", "[sc2catalog]")
+     CHECK(catalog.AnimationsFor(ContentRef::FromPath("footman.mdx")).empty());
+ }
+ 
++TEST_CASE("A host's own animation list wins over the catalog", "[sc2catalog]") {
++    MapProvider provider = MakeProvider();
++    Sc2ModelCatalog catalog;
++    const auto zagara = ContentRef::FromPath("mods/a/assets/units/heroes/storm_hero_zagara_base/"
++                                             "storm_hero_zagara_base.m3");
++    const auto unknown = ContentRef::FromPath("maps/x/assets/thing.m3");
++    catalog.SetHostAnimations(zagara, {"assets/own.m3a"});
++    catalog.SetHostAnimations(unknown, {"assets/thing.m3a"});
++    // The host said so, so a provider change does not unsay it.
++    catalog.SetContentProvider(&provider);
++    REQUIRE(catalog.Prewarm());
++    CHECK(catalog.AnimationsFor(zagara) == std::vector<std::string>{"assets/own.m3a"});
++    // Slashes and case are a spelling, not a different model.
++    CHECK(catalog.AnimationsFor(ContentRef::FromPath("Maps\\X\\Assets\\Thing.m3")).size() == 1);
++    // This path only: the same model elsewhere still gets the catalog's answer.
++    CHECK(catalog.AnimationsFor(ContentRef::FromPath("Storm_Hero_Zagara_Base.m3")).size() == 2);
++
++    // Empty is an answer ("none"), not a gap for the catalog to fill.
++    catalog.SetHostAnimations(zagara, {});
++    CHECK(catalog.AnimationsFor(zagara).empty());
++}
++
++TEST_CASE("A host-supplied animation file that is missing is skipped", "[sc2catalog]") {
++    MapProvider provider; // no GameData and no `.m3a`, as on the web
++    Sc2ModelCatalog catalog;
++    catalog.SetContentProvider(&provider);
++    const auto model = ContentRef::FromPath("assets/thing.m3");
++    catalog.SetHostAnimations(model, {"assets/gone.m3a"});
++    M3ModelAdapter adapter{whiteout::m3::Model{}};
++    CHECK(catalog.Apply(adapter, model) == 0);
++    CHECK_FALSE(catalog.Loaded()); // answered without walking the storage
++}
++
+ TEST_CASE("Changing the install drops the index", "[sc2catalog]") {
+     MapProvider a = MakeProvider();
+     MapProvider b;
+-- 
+2.56.1
+

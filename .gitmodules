@@ -1,4 +1,4 @@
 [submodule "engine"]
 	path = engine
-	url = https://github.com/sc2-arcade-watcher/WhiteoutFlakes.git
-	branch = s2-viewer
+	url = https://github.com/FernandoS27/WhiteoutFlakes.git
+	ignore = dirty

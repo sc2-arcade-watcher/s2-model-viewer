@@ -3,6 +3,8 @@
 # for a font it embeds).
 set -euo pipefail
 cd "$(dirname "$0")"
+git submodule sync --quiet engine
+[ ! -e engine/.git ] || cmake -P cmake/engine-patches.cmake
 git submodule update --init engine
 git -C engine submodule update --init --depth 1 externals/WhiteoutLib externals/imgui externals/Wc3Shaders
 (cd app && pnpm install --frozen-lockfile)

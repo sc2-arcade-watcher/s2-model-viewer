@@ -9,6 +9,7 @@ See `README.md` for the layout, setup and scripts.
   Keep it so.
 - Raise `kServerRevision` (`server/sc2_server.cpp`) when the same game build would answer differently; clients keep
   stock files for good.
-- `engine/` is a pinned submodule. Change the engine in its own repository, never here.
+- `engine/` is plain upstream, pinned. Our changes to it are `patches/*.patch`, which CMake applies; never edit `engine/`.
+  Keep them few and small: each has to be fitted again when the pin moves.
 - No game files, map files or keys in the repository or its fixtures.
 - Local files a visitor opens never leave their browser.

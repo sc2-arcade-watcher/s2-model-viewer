@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Thu, 24 Dec 2026 08:25:10 +0100
+Subject: [PATCH] WebViewer: frame the playing animation, load the engine by
+ build
+
+---
+ packages/whiteout-js-viewer/CMakeLists.txt    |  9 ++-
+ packages/whiteout-js-viewer/README.md         |  6 ++
+ .../whiteout-js-viewer/native/wf_camera.cpp   | 68 +++++++++++++++----
+ .../native/wf_web_internal.h                  |  3 +
+ packages/whiteout-js-viewer/stamp-build.cmake | 10 +++
+ packages/whiteout-js-viewer/wf-prefetch.js    |  4 +-
+ packages/whiteout-js-viewer/wf-viewer.js      | 30 +++++---
+ 7 files changed, 106 insertions(+), 24 deletions(-)
+ create mode 100644 packages/whiteout-js-viewer/stamp-build.cmake
+
+diff --git a/packages/whiteout-js-viewer/CMakeLists.txt b/packages/whiteout-js-viewer/CMakeLists.txt
+index 21977f03..e80c5ff7 100644
+--- a/packages/whiteout-js-viewer/CMakeLists.txt
++++ b/packages/whiteout-js-viewer/CMakeLists.txt
+@@ -6,7 +6,7 @@
+ #   whiteout-js-viewer/
+ #     package.json, README.md
+ #     index.js, hive-app.js, wf-*.js, web-audio.js   (copied from this dir)
+-#     wf-core.js, wf-core.wasm                       (built by wf_web)
++#     wf-core.js, wf-core.wasm, wf-build.js          (built by wf_web)
+ #
+ # The directory above is what gets `npm publish`'d. The web_viewer demo
+ # (tools/web_viewer/) copies index.html + sw.js next to it for the dev
+@@ -105,3 +105,10 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/prebuilt/shaders/webgpu")
+ else()
+     message(WARNING "prebuilt/shaders/webgpu missing — wasm build will have no shader bundles to serve")
+ endif()
++
++# wf-build.js names the build by its content, for the URLs the package loads the
++# runtime and shaders from. Last, so it sees the shaders staged above.
++add_custom_command(TARGET wf_web POST_BUILD
++    COMMAND ${CMAKE_COMMAND} "-DDIR=${_wf_pkg_dir}" -P "${CMAKE_CURRENT_SOURCE_DIR}/stamp-build.cmake"
++    COMMENT "Stamping wf-build.js"
++)
+diff --git a/packages/whiteout-js-viewer/README.md b/packages/whiteout-js-viewer/README.md
+index 50d9fc20..5ce1e274 100644
+--- a/packages/whiteout-js-viewer/README.md
++++ b/packages/whiteout-js-viewer/README.md
+@@ -35,6 +35,8 @@ ESM only. The entry point top-level-`await`s the wasm module, so import it from
+ a `<script type="module">` or a bundler that supports top-level await.
+ `wf-core.wasm` and `shaders/webgpu/*.bls` are fetched at run time relative to the
+ module's own URL, so a bundler must emit them as assets rather than inline them.
++Their URLs carry the build (`?v=<hash>`, from `wf-build.js`), so a server may let
++browsers keep them for good. Have it revalidate the package's other `.js` files.
+ 
+ ## The UI shell
+ 
+@@ -93,6 +95,10 @@ model.addInstance().setSequence('Stand - 1').setTeamColor(0);
+ that, swapping in as they land. A `pathSolver` may return a single URL or an
+ array of candidates, tried in order until one answers.
+ 
++`fitCamera(instance, { rest, sequence, follow })` frames a model. Give it the
++index of the usual animation and of the one playing to make room for both
++(`.m3` only); with `follow`, a camera the visitor has moved is left alone.
++
+ **Viewer** — `init` · `load` · `loadModel` · `setPathSolver` · `setBackground` ·
+ `setHdMode` / `setForceHd` · `setLightingMode` · `setShowGrid` ·
+ `setShadowsEnabled` · `setBloomEnabled` · `setAoEnabled` · `setDebugView` ·
+diff --git a/packages/whiteout-js-viewer/native/wf_camera.cpp b/packages/whiteout-js-viewer/native/wf_camera.cpp
+index 62db949f..97826368 100644
+--- a/packages/whiteout-js-viewer/native/wf_camera.cpp
++++ b/packages/whiteout-js-viewer/native/wf_camera.cpp
+@@ -41,19 +41,55 @@ void wf_camera_reset(WfRenderer* h) {
+     h->renderer.Camera().Reset();
+ }
+ 
+-// Frame the whole model for a canvas of this aspect, from a three-quarter view:
+-// head-on, a building reads as flat.
++// Frame a model for a canvas of this aspect. `restSequence` is how it usually
++// stands and `sequence` what it is playing, either -1 for none: the view holds
++// both, so animations share one framing until one needs more room.
+ // Fits the bounding sphere, so nothing is cropped however the model is then
+-// orbited, plus some room for it to move in. Returns 0, leaving the camera alone, for a model with no extent.
+-int wf_camera_fit(WfRenderer* h, uint32_t actor, float aspect) {
++// orbited, plus some room for it to move in.
++//
++// `follow` is for a change of animation: it keeps the angle, and does nothing
++// once the visitor has zoomed, panned or picked a model camera. Otherwise the
++// view starts over from three quarters: head-on, a building reads as flat.
++//
++// Returns 0, leaving the camera alone, for a model with no extent.
++int wf_camera_fit(WfRenderer* h, uint32_t actor, float aspect, int restSequence, int sequence,
++                  int follow) {
+     if (!h || !(aspect > 0.0f)) return 0;
++    auto cam = h->renderer.Camera();
++    if (follow) {
++        const auto t = cam.GetTarget();
++        if (h->cameraPresetIdx >= 0 || cam.GetDistance() != h->fitDistance || t.x != h->fitTarget.x ||
++            t.y != h->fitTarget.y || t.z != h->fitTarget.z)
++            return 0;
++    }
+     auto av = h->renderer.Actor(actor);
+     whiteout::flakes::Vector3f lo{}, hi{};
+     if (!av.IsValid() || !av.ModelBounds(lo, hi)) return 0;
+ 
+-    const float dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
+-    const float radius = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+-    if (!(radius > 0.0f) || !std::isfinite(radius)) return 0;
++    const auto grow = [&](int seq) {
++        whiteout::flakes::Vector3f a{}, b{};
++        if (seq < 0 || !av.SequenceBounds(seq, a, b)) return;
++        lo = {(std::min)(lo.x, a.x), (std::min)(lo.y, a.y), (std::min)(lo.z, a.z)};
++        hi = {(std::max)(hi.x, b.x), (std::max)(hi.y, b.y), (std::max)(hi.z, b.z)};
++    };
++    const auto radiusOf = [&] {
++        const float dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
++        return 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
++    };
++    grow(restSequence);
++    const auto restLo = lo, restHi = hi;
++    const float restRadius = radiusOf();
++    if (!(restRadius > 0.0f) || !std::isfinite(restRadius)) return 0;
++    if (sequence != restSequence) grow(sequence);
++    float radius = radiusOf();
++    // An aircraft shot down falls many times its own size. Stay close enough to
++    // see it, on where it stands.
++    constexpr float kMostGrowth = 4.0f;
++    if (radius > kMostGrowth * restRadius) {
++        radius = kMostGrowth * restRadius;
++        lo = restLo;
++        hi = restHi;
++    }
+ 
+     // Half angles as Camera::ProjectionRH derives them from the diagonal one;
+     // the narrower is what crops.
+@@ -61,13 +97,14 @@ int wf_camera_fit(WfRenderer* h, uint32_t actor, float aspect) {
+     const float halfV = 0.5f * CameraView::kDefaultFovDiagonal / std::sqrt(1.0f + aspect * aspect);
+     const float halfAngle = (std::min)(halfV, std::atan(aspect * std::tan(halfV)));
+ 
+-    h->cameraPresetActor = 0;
+-    h->cameraPresetIdx   = -1;
+-    auto cam = h->renderer.Camera();
+-    cam.Reset();
+-    // Rotate works in drag pixels of 0.02 rad: 30 degrees around, and up to
+-    // about 20 from the default 17.
+-    cam.Rotate(-26, 3);
++    if (!follow) {
++        h->cameraPresetActor = 0;
++        h->cameraPresetIdx   = -1;
++        cam.Reset();
++        // Rotate works in drag pixels of 0.02 rad: 30 degrees around, and up to
++        // about 20 from the default 17.
++        cam.Rotate(-26, 3);
++    }
+     cam.SetTarget((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
+     const float distance = 1.15f * radius / std::sin(halfAngle);
+     // Skyboxes and cinematic sets are up to thousands of times a unit's size.
+@@ -77,6 +114,9 @@ int wf_camera_fit(WfRenderer* h, uint32_t actor, float aspect) {
+         cam.SetClip((std::max)(CameraView::kDefaultNearZ, distance * 1e-3f), 2.0f * distance + 2.0f * radius);
+     }
+     cam.SetDistance(distance);
++    // As the camera took them, clamped: what `follow` compares with.
++    h->fitDistance = cam.GetDistance();
++    h->fitTarget   = cam.GetTarget();
+     return 1;
+ }
+ 
+diff --git a/packages/whiteout-js-viewer/native/wf_web_internal.h b/packages/whiteout-js-viewer/native/wf_web_internal.h
+index c9a8b081..c2e96646 100644
+--- a/packages/whiteout-js-viewer/native/wf_web_internal.h
++++ b/packages/whiteout-js-viewer/native/wf_web_internal.h
+@@ -31,6 +31,9 @@ struct WfRenderer {
+     // Mirrors desktop viewer's activeCameraPresetIdx_ + animator pair.
+     std::uint32_t cameraPresetActor = 0;
+     int           cameraPresetIdx   = -1;
++    // Where wf_camera_fit last put the camera, to tell whether it was moved.
++    float                      fitDistance = 0.0f;
++    whiteout::flakes::Vector3f fitTarget{};
+ };
+ 
+ // Last facade-level error. -fno-exceptions, so genuine deps errors
+diff --git a/packages/whiteout-js-viewer/stamp-build.cmake b/packages/whiteout-js-viewer/stamp-build.cmake
+new file mode 100644
+index 00000000..9b5518c9
+--- /dev/null
++++ b/packages/whiteout-js-viewer/stamp-build.cmake
+@@ -0,0 +1,10 @@
++# Writes DIR/wf-build.js, exporting BUILD: a hash of the runtime and shaders.
++file(GLOB_RECURSE _files "${DIR}/shaders/*.bls") # sorted, so the hash is stable
++set(_all "")
++foreach(_f "${DIR}/wf-core.wasm" "${DIR}/wf-core.js" ${_files})
++    file(SHA256 "${_f}" _hash)
++    string(APPEND _all "${_hash}")
++endforeach()
++string(SHA256 _build "${_all}")
++string(SUBSTRING "${_build}" 0 16 _build)
++file(WRITE "${DIR}/wf-build.js" "export const BUILD = '${_build}';\n")
+diff --git a/packages/whiteout-js-viewer/wf-prefetch.js b/packages/whiteout-js-viewer/wf-prefetch.js
+index b4260fcb..04c3301f 100644
+--- a/packages/whiteout-js-viewer/wf-prefetch.js
++++ b/packages/whiteout-js-viewer/wf-prefetch.js
+@@ -2,6 +2,8 @@
+ // DNC unit, event-data SLKs) that wf_init reads before any model loads.
+ // Bytes go into FetchContentProvider via _wf_provider_put.
+ 
++import { BUILD } from './wf-build.js';
++
+ const VS_SHADERS = ['foliage', 'gritty_hd', 'hd', 'imgui', 'popcornfx',
+                     'sd_highspec', 'sd_on_hd', 'sprite', 'terrain', 'toon_hd'];
+ // bloomextract/bloomcombine back PostProcessService's bloom and depthoffield
+@@ -172,7 +174,7 @@ export async function prefetchShaders(viewer) {
+         ...PS_SHADERS.map(n => `shaders/webgpu/ps/${n}.bls`),
+     ];
+     await Promise.all(paths.map(async (path) => {
+-        const url = new URL('./' + path, import.meta.url).href;
++        const url = new URL(`./${path}?v=${BUILD}`, import.meta.url).href;
+         const res = await fetchResult(url);
+         if (!res) { console.warn('[wf] prefetch FAIL ' + path); return; }
+         putBytes(viewer, path, res.bytes);
+diff --git a/packages/whiteout-js-viewer/wf-viewer.js b/packages/whiteout-js-viewer/wf-viewer.js
+index 89fe0221..4b134ef9 100644
+--- a/packages/whiteout-js-viewer/wf-viewer.js
++++ b/packages/whiteout-js-viewer/wf-viewer.js
+@@ -9,8 +9,11 @@ import { pumpAssetNeeds, retryFailedAssets } from './wf-asset-pump.js';
+ import { prefetchEngineAssets, prefetchShaders } from './wf-prefetch.js';
+ import { cascContentsUrl, directUrl, requestName } from './hive-resolve.js';
+ 
+-// Cache-bust the module URL — the ES module map ignores HTTP no-store.
+-const { default: createModule } = await import(`./wf-core.js?t=${Date.now()}`);
++import { BUILD } from './wf-build.js';
++
++// The runtime's two files only work as a pair, so both carry the build they
++// came from: a new build is always fetched, an unchanged one never again.
++const { default: createModule } = await import(`./wf-core.js?v=${BUILD}`);
+ 
+ // Web Crypto caps getRandomValues at 64 KiB/call; Emscripten asks for
+ // ~294 KiB at startup. Chunk the native API once, on module load.
+@@ -270,6 +273,7 @@ export class WhiteoutViewer {
+             console.error('[wf] uncaptured GPU error:', e.error);
+         });
+         device.lost.then((info) => {
++            if (info.reason === 'destroyed') return; // by dispose()
+             console.error('[wf] device lost:', info.reason, info.message);
+         });
+         this._device = device;
+@@ -309,11 +313,11 @@ export class WhiteoutViewer {
+                         // (e.g. /whiteout-js-viewer/), a document-relative
+                         // './wf-core.wasm' would mis-resolve to the host root.
+                         const url = new URL(
+-                            './wf-core.wasm?t=' + Date.now(),
++                            './wf-core.wasm?v=' + BUILD,
+                             import.meta.url).href;
+                         trace('iw: streaming fetch+compile of ' + url + ' @' + elapsed());
+                         const { module, instance } = await WebAssembly.instantiateStreaming(
+-                            fetch(url, { cache: 'no-store' }), imports);
++                            fetch(url), imports);
+                         trace('iw: streaming compile+instantiate done @' + elapsed());
+                         success(instance, module);
+                     })().catch((e) => trace('iw: ERR ' + (e && e.message || e)));
+@@ -612,7 +616,8 @@ export class WhiteoutViewer {
+ 
+     resetCamera() {
+         // Back to the fitted view once a host has asked for one.
+-        if (this.fitCamera(this._fitted)) return;
++        const { instance, ...sequences } = this._fitted || {};
++        if (this.fitCamera(instance, sequences)) return;
+         if (this._handle) this._module._wf_camera_reset(this._handle);
+     }
+     // Turn the camera as a drag of this many pixels would.
+@@ -628,11 +633,17 @@ export class WhiteoutViewer {
+     // Frame all of `instance` in the canvas, from the default angle. False
+     // when the model carries no size to fit, which leaves the camera alone.
+     // From then on resetCamera() and a double-click return to this view.
+-    fitCamera(instance) {
++    //
++    // An animation can reach outside the model's resting shape. Name the one
++    // playing (`sequence`) and the usual one (`rest`), by index, to make room
++    // for both. `follow` is for a change of animation: it keeps the angle, and
++    // leaves a camera the visitor has zoomed or panned where it is.
++    fitCamera(instance, { rest = -1, sequence = -1, follow = false } = {}) {
+         if (!this._handle || !instance || !instance._handle) return false;
+-        this._fitted = instance;
++        this._fitted = { instance, rest, sequence };
+         const aspect = this.canvas.width / Math.max(1, this.canvas.height);
+-        return this._module._wf_camera_fit(this._handle, instance._handle, aspect) === 1;
++        return this._module._wf_camera_fit(this._handle, instance._handle, aspect,
++                                           rest, sequence, follow ? 1 : 0) === 1;
+     }
+     // Wheel-equivalent zoom in detent steps; positive pulls the camera in.
+     // For on-screen +/- buttons, where there is no wheel to listen to.
+@@ -669,6 +680,9 @@ export class WhiteoutViewer {
+             this._module._wf_destroy(this._handle);
+             this._handle = 0;
+         }
++        // Frees all it holds on the graphics card now, not when collected.
++        if (this._device) this._device.destroy();
++        this._device = null;
+     }
+ 
+     // ---- model load internals -----------------------------------------
+-- 
+2.56.1
+
