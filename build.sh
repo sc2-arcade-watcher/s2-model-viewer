@@ -9,6 +9,6 @@ build web
 (cd app && pnpm build)
 rm -rf publish
 mkdir -p publish/web
-cp build/server/server/wf_sc2_server THIRD-PARTY-NOTICES.md publish/
+cp build/server/server/wf_sc2_server LICENSE THIRD-PARTY-NOTICES.md publish/
 cp -r app/dist/. build/web/web/whiteout-js-viewer publish/web/
-cp THIRD-PARTY-NOTICES.md publish/web/
+cp LICENSE THIRD-PARTY-NOTICES.md publish/web/

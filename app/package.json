@@ -1,6 +1,7 @@
 {
   "name": "sc2-viewer",
   "private": true,
+  "license": "BSD-3-Clause",
   "type": "module",
   "packageManager": "pnpm@12.23.0",
   "scripts": {

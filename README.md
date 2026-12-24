@@ -2,6 +2,12 @@
 
 Web app for browsing StarCraft II's models in 3D, or opening your own `.m3`, `.m3a` and `.dds` files in the page.
 
+- **Unofficial.** Not affiliated with or endorsed by Blizzard Entertainment.
+- **Ships no game files.** The server reads a StarCraft II install that you provide.
+- **Your own files stay with you.** Files you open are never uploaded.
+- **Work in progress.** Rendering is not complete: some models, such as low-yield minerals and
+  the high-yield geyser, draw wrongly.
+
 | Path | Contents |
 | --- | --- |
 | `app/` | The page: Vue 3, Vite, Tailwind 4 |
@@ -41,3 +47,10 @@ is pushed to the fork, move the pin: `git -C engine fetch && git -C engine check
 
 The server uses engine headers that are not public API (the `#include`s at the top of `server/sc2_server.cpp`), so a new
 pin can break its build.
+
+## License
+
+BSD-3-Clause, see [LICENSE](LICENSE). The engine and WhiteoutLib are BSD-3-Clause too; their notices, and the other
+components, are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+StarCraft II's models, textures and sounds belong to Blizzard Entertainment and are not covered by this license.
