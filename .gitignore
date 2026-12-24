@@ -3,3 +3,6 @@
 /local.env
 node_modules/
 dist/
+# Local to this machine
+/docs/plans/
+/CLAUDE.local.md
