@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Sat, 26 Dec 2026 18:34:11 +0100
+Subject: [PATCH] WebGPU: leave out StarCraft II volumes and screen particles
+
+The backend can resume multi-target passes since 87e87538, which turned
+both on in the browser. Their pipelines fail validation there and void
+every frame. They stay out, as before; and a pipeline that failed skips
+its draws instead of the frame.
+---
+ src/gfx/webgpu/webgpu_command_list.cpp                   | 6 +++++-
+ src/renderer/profiles/sc2_heroes/m3_standard_shading.cpp | 5 ++++-
+ src/renderer/render_pipeline.cpp                         | 3 ++-
+ 3 files changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/src/gfx/webgpu/webgpu_command_list.cpp b/src/gfx/webgpu/webgpu_command_list.cpp
+index 47612bb8..7626fe51 100644
+--- a/src/gfx/webgpu/webgpu_command_list.cpp
++++ b/src/gfx/webgpu/webgpu_command_list.cpp
+@@ -594,8 +594,12 @@ void WebGPUCommandList::BindPipeline(PipelineHandle h) {
+         lastBoundPipeline_ = PipelineHandle::Invalid;
+         return;
+     }
+-    if (!pipe || !pipe->graphics)
++    if (!pipe || !pipe->graphics) {
++        // It failed to compile. A draw without it would void the whole frame.
++        skipDraws_ = true;
++        lastBoundPipeline_ = PipelineHandle::Invalid;
+         return;
++    }
+     if (!pass_)
+         return;
+     skipDraws_ = false;
+diff --git a/src/renderer/profiles/sc2_heroes/m3_standard_shading.cpp b/src/renderer/profiles/sc2_heroes/m3_standard_shading.cpp
+index 74332146..bd5f2768 100644
+--- a/src/renderer/profiles/sc2_heroes/m3_standard_shading.cpp
++++ b/src/renderer/profiles/sc2_heroes/m3_standard_shading.cpp
+@@ -754,8 +754,11 @@ void M3StandardShading::RenderVolumeThickness(gfx::IGFXCommandList* cmd, gfx::Te
+                                               const Matrix44f& view, const Matrix44f& proj,
+                                               const Vector3f& cameraPos, u32 width, u32 height) {
+     volumeSlots_.clear();
+-    Init();
+     auto* gfxDev = rs_.Pipeline().Gfx();
++    // Its pipelines fail WebGPU's validation. A volume without thickness is not drawn.
++    if (gfxDev && gfxDev->GetApi() == gfx::GfxApi::WebGPU)
++        return;
++    Init();
+     if (!cmd || !gfxDev || !IsAvailable() || psVolumeThickness_ == gfx::ShaderHandle::Invalid ||
+         sceneDepth == gfx::TextureHandle::Invalid || width == 0 || height == 0)
+         return;
+diff --git a/src/renderer/render_pipeline.cpp b/src/renderer/render_pipeline.cpp
+index 75c04c94..e9c61abf 100644
+--- a/src/renderer/render_pipeline.cpp
++++ b/src/renderer/render_pipeline.cpp
+@@ -892,7 +892,8 @@ void RenderPipeline::RenderSc2ScreenParticles(const std::vector<particle::Emitte
+     // The scene pass resumes with its every attachment loaded, which Metal and
+     // WebGPU cannot do yet; there the emitters stay out of the frame.
+     if (!m3 || !cmd || scene.colors[0] == gfx::TextureHandle::Invalid ||
+-        scene.depth == gfx::TextureHandle::Invalid || (scene.colorCount > 1 && !cmd->SupportsMrtLoad()))
++        scene.depth == gfx::TextureHandle::Invalid || (scene.colorCount > 1 && !cmd->SupportsMrtLoad()) ||
++        impl_->gfx_->GetApi() == gfx::GfxApi::WebGPU)
+         return;
+     const gfx::TextureHandle target = m3->ScreenParticleTarget(scene.width, scene.height);
+     if (target == gfx::TextureHandle::Invalid)
+-- 
+2.56.1
+
