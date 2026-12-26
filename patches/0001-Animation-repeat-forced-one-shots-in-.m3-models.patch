@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Talvbot <talvbot@talv.space>
-Date: Wed, 23 Dec 2026 21:59:05 +0100
+Date: Sat, 26 Dec 2026 10:38:29 +0100
 Subject: [PATCH] Animation: repeat forced one-shots in .m3 models
 
 A one-shot forced to loop wrapped its frame time but not its elapsed
@@ -11,10 +11,10 @@ clock, which is the one .m3 samples, so it played once and froze.
  2 files changed, 24 insertions(+), 1 deletion(-)
 
 diff --git a/src/renderer/animation/clip_playlist.cpp b/src/renderer/animation/clip_playlist.cpp
-index 33feca69..a1126b7d 100644
+index ed530ab4..88963672 100644
 --- a/src/renderer/animation/clip_playlist.cpp
 +++ b/src/renderer/animation/clip_playlist.cpp
-@@ -513,7 +513,9 @@ void ClipPlaylist::Advance(i32 nowMs, std::span<const SequenceInfo> seqs, bool f
+@@ -541,7 +541,9 @@ void ClipPlaylist::Advance(i32 nowMs, std::span<const SequenceInfo> seqs, bool f
          }
  
          p.frameMs = w.frameMs;
@@ -26,12 +26,12 @@ index 33feca69..a1126b7d 100644
  
          // With no primary play the newest one reports the time, so a purely
 diff --git a/tests/clip_playlist_test.cpp b/tests/clip_playlist_test.cpp
-index 7ee11d87..9eb3db13 100644
+index 091c266f..3507b35b 100644
 --- a/tests/clip_playlist_test.cpp
 +++ b/tests/clip_playlist_test.cpp
-@@ -1215,3 +1215,24 @@ TEST_CASE("CutToSequence cuts under a blending policy, once", "[clip_playlist][t
-     pl.Advance(700, seqs, false);
-     REQUIRE(pl.Clips().size() == 2);
+@@ -1323,3 +1323,24 @@ TEST_CASE("A driver takes over from the model it replaces", "[clip_playlist][dri
+         CHECK(next.TimeMs() == 1500);
+     }
  }
 +
 +// `.m3` samples `elapsedMs`, not the wrapped frame time: with only the latter

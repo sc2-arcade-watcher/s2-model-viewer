@@ -13,6 +13,9 @@
                 "WDX_BUILD_VIEWER": "OFF",
                 "WDX_ENABLE_TRACY": "OFF",
                 "WDX_ENABLE_IMGUI": "OFF",
+                "WDX_ENABLE_FACE": "OFF",
+                "WDX_ENABLE_D4": "OFF",
+                "WDX_ENABLE_OVERWATCH": "OFF",
                 "WDX_BUILD_WC3_SHADERS": "OFF",
                 "WDX_BUILD_WC3_DEBUG_SHADERS": "OFF",
                 "WDX_USE_PREBUILT_SHADERS": "ON"

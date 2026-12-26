@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Sat, 26 Dec 2026 10:39:26 +0100
+Subject: [PATCH] WebViewer: restart, missing files and hosts without Warcraft
+ III
+
+restartSequence(), rotateBy(), assetCounts(), a hook for files nothing
+could supply, and engineAssets: false. dispose() frees the device.
+---
+ include/whiteout/flakes/actor_view.h          |  3 +++
+ .../whiteout-js-viewer/native/exports.txt     |  1 +
+ .../whiteout-js-viewer/native/wf_actor.cpp    |  7 ++++++
+ packages/whiteout-js-viewer/wf-asset-pump.js  |  4 +++-
+ packages/whiteout-js-viewer/wf-instance.js    |  6 +++++
+ packages/whiteout-js-viewer/wf-viewer.js      | 24 +++++++++++++++++--
+ src/public_api/renderer_api.cpp               |  4 ++++
+ 7 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/include/whiteout/flakes/actor_view.h b/include/whiteout/flakes/actor_view.h
+index a06902f9..35a199dd 100644
+--- a/include/whiteout/flakes/actor_view.h
++++ b/include/whiteout/flakes/actor_view.h
+@@ -109,6 +109,9 @@ public:
+     std::vector<SequenceInfo> Sequences() const;
+     i32 ActiveSequenceIndex() const;
+     void SetActiveSequence(i32);
++    /// @brief Start the active sequence over, even one that has ended.
++    ///        @ref SetActiveSequence does nothing when the index is unchanged.
++    void RestartSequence();
+     i32 AnimationTimeMs() const;
+     void SetAnimationTimeMs(i32);
+     /// @brief The clock the actor's global sequences loop on: time since it
+diff --git a/packages/whiteout-js-viewer/native/exports.txt b/packages/whiteout-js-viewer/native/exports.txt
+index 97947738..038b42c9 100644
+--- a/packages/whiteout-js-viewer/native/exports.txt
++++ b/packages/whiteout-js-viewer/native/exports.txt
+@@ -43,6 +43,7 @@ _wf_clear_splats
+ _wf_actor_destroy
+ _wf_actor_set_transform
+ _wf_actor_set_sequence
++_wf_actor_restart_sequence
+ _wf_actor_set_loop_mode
+ _wf_actor_set_team_color
+ _wf_actor_set_playback_speed
+diff --git a/packages/whiteout-js-viewer/native/wf_actor.cpp b/packages/whiteout-js-viewer/native/wf_actor.cpp
+index 2f617a1c..5f6c2b2f 100644
+--- a/packages/whiteout-js-viewer/native/wf_actor.cpp
++++ b/packages/whiteout-js-viewer/native/wf_actor.cpp
+@@ -92,6 +92,13 @@ void wf_actor_set_sequence(WfRenderer* h, uint32_t actor, int seqIdx) {
+     if (av.IsValid()) av.SetActiveSequence(seqIdx);
+ }
+ 
++// Play the current sequence from its start; setting it again is ignored.
++void wf_actor_restart_sequence(WfRenderer* h, uint32_t actor) {
++    if (!h) return;
++    auto av = h->renderer.Actor(actor);
++    if (av.IsValid()) av.RestartSequence();
++}
++
+ // 0=SD, 1=HD. JS forwards into wf_set_render_mode after spawn.
+ int wf_actor_preferred_render_mode(WfRenderer* h, uint32_t actor) {
+     if (!h) return 0;
+diff --git a/packages/whiteout-js-viewer/wf-asset-pump.js b/packages/whiteout-js-viewer/wf-asset-pump.js
+index 4b541be3..e45c0581 100644
+--- a/packages/whiteout-js-viewer/wf-asset-pump.js
++++ b/packages/whiteout-js-viewer/wf-asset-pump.js
+@@ -178,7 +178,9 @@ export async function fetchAndApplyAsset(viewer, pathSolver, kind, subKind, relP
+     if (viewer._onFetchStart) viewer._onFetchStart(relPath);
+     if (viewer._noteDependency) viewer._noteDependency(+1);
+     try {
+-        return await fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath);
++        const outcome = await fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath);
++        if (outcome === FETCH_FAILED && viewer._onFetchMissing) viewer._onFetchMissing(relPath);
++        return outcome;
+     } finally {
+         if (viewer._noteDependency) viewer._noteDependency(-1);
+         if (viewer._onFetchEnd) viewer._onFetchEnd(relPath);
+diff --git a/packages/whiteout-js-viewer/wf-instance.js b/packages/whiteout-js-viewer/wf-instance.js
+index b6577619..a7200ce3 100644
+--- a/packages/whiteout-js-viewer/wf-instance.js
++++ b/packages/whiteout-js-viewer/wf-instance.js
+@@ -184,6 +184,12 @@ export class Instance {
+         this._M._wf_actor_set_sequence(this._vh, this._handle, idx | 0);
+         return this;
+     }
++    // From the start again, including one that has ended.
++    restartSequence() {
++        if (this._handle) this._M._wf_actor_restart_sequence(this._vh, this._handle);
++        return this;
++    }
++    // 0 repeats every sequence; 1 and 2 play a one-shot once, as authored.
+     setSequenceLoopMode(mode) {
+         if (this._handle) this._M._wf_actor_set_loop_mode(this._vh, this._handle, mode | 0);
+         return this;
+diff --git a/packages/whiteout-js-viewer/wf-viewer.js b/packages/whiteout-js-viewer/wf-viewer.js
+index ec9727c6..6baea02c 100644
+--- a/packages/whiteout-js-viewer/wf-viewer.js
++++ b/packages/whiteout-js-viewer/wf-viewer.js
+@@ -321,6 +321,9 @@ export class WhiteoutViewer {
+         // `options.engineCache`: false keeps the engine files out of the
+         // browser's Cache Storage (wf-prefetch.js, openEngineCache).
+         this._engineCache = options.engineCache !== false;
++        // `options.engineAssets`: false for a host with no Warcraft III
++        // content, which is all the engine files serve.
++        this._engineAssets = options.engineAssets !== false;
+         // `onProgress({ phase, loaded, total, done })`: phases `device`,
+         // `core` (wasm bytes) and `shaders` during init(), `engine` (files,
+         // which init() does not wait for), `model` (bytes, with its `src`)
+@@ -533,6 +536,7 @@ export class WhiteoutViewer {
+     // frame after it lands. A group of which nothing came is forgotten, so
+     // the next call asks again.
+     _engineGroup(name, { priority, progress } = {}) {
++        if (!this._engineAssets) return Promise.resolve();
+         const mode = this._iblMode;
+         const key = name === 'ibl' ? 'ibl' + mode : name;
+         const have = this._engineGroups.get(key);
+@@ -610,6 +614,7 @@ export class WhiteoutViewer {
+             console.error('[wf] uncaptured GPU error:', e.error);
+         });
+         device.lost.then((info) => {
++            if (info.reason === 'destroyed') return; // by dispose()
+             console.error('[wf] device lost:', info.reason, info.message);
+         });
+         this._device = device;
+@@ -802,8 +807,10 @@ export class WhiteoutViewer {
+     // surfaces after load(). Returns one URL or a fallback chain.
+     setPathSolver(solver) { this._lazySolver = solver; }
+ 
+-    // Per-dep progress hooks — start when queued, end when resolved.
+-    setFetchHooks({ start, end } = {}) {
++    // Per-dep progress hooks — start when queued, end when resolved, missing
++    // when no candidate URL had it (again on each later retry that fails).
++    setFetchHooks({ start, end, missing } = {}) {
++        this._onFetchMissing = typeof missing === 'function' ? missing : null;
+         this._onFetchStart = typeof start === 'function' ? start : null;
+         this._onFetchEnd   = typeof end   === 'function' ? end   : null;
+     }
+@@ -1014,6 +1021,16 @@ export class WhiteoutViewer {
+         return this._module._wf_camera_fit(this._handle, instance._handle, aspect,
+                                            rest, sequence, follow ? 1 : 0) === 1;
+     }
++    // Turn the camera as a drag of this many pixels would.
++    rotateBy(dx, dy) {
++        if (this._handle) this._module._wf_camera_rotate(this._handle, dx | 0, dy | 0);
++    }
++    // How many assets the scene wants, and how many have arrived.
++    assetCounts() {
++        if (!this._handle) return { wanted: 0, loaded: 0 };
++        const stat = (i) => this._module._wf_assets_stat(this._handle, i);
++        return { wanted: stat(0), loaded: stat(1) };
++    }
+     // Wheel-equivalent zoom in detent steps; positive pulls the camera in.
+     // For on-screen +/- buttons, where there is no wheel to listen to.
+     zoomBy(steps) {
+@@ -1056,6 +1073,9 @@ export class WhiteoutViewer {
+             this._module._wf_destroy(this._handle);
+             this._handle = 0;
+         }
++        // Frees all it holds on the graphics card now, not when collected.
++        if (this._device) this._device.destroy();
++        this._device = null;
+     }
+ 
+     // ---- model load internals -----------------------------------------
+diff --git a/src/public_api/renderer_api.cpp b/src/public_api/renderer_api.cpp
+index 95fea5de..773c711e 100644
+--- a/src/public_api/renderer_api.cpp
++++ b/src/public_api/renderer_api.cpp
+@@ -877,6 +877,10 @@ void ActorView::SetActiveSequence(i32 i) {
+     if (auto* a = FindActor(impl_, handle_))
+         a->animation.SetActiveSequenceIndex(i);
+ }
++void ActorView::RestartSequence() {
++    if (auto* a = FindActor(impl_, handle_))
++        a->animation.Playlist().Restart(a->cursor.actorTimeMs);
++}
+ i32 ActorView::AnimationTimeMs() const {
+     auto* a = FindActor(impl_, handle_);
+     return a ? a->animation.TimeMs() : 0;
+-- 
+2.56.1
+

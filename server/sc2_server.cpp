@@ -38,7 +38,7 @@ constexpr const char* kShort = "public, max-age=300";
 
 // Part of the build tag: raise it when the same game build would answer
 // differently (mod precedence, index format), or clients keep the old bytes.
-constexpr int kServerRevision = 1;
+constexpr int kServerRevision = 2;
 
 struct Args {
     std::string sc2Dir;
@@ -275,7 +275,8 @@ int main(int argc, char** argv) {
         const std::string etag = ETagFor(build, *path);
         if (Unchanged(req, etag)) return NotModified(etag, kImmutable);
         io::SourceRead read;
-        if (!storage->Read(*path, read)) return wf_http::Text(404, "not found", kShort);
+        // The art tier picks between Warcraft III's two sets of files; other games ignore it.
+        if (!storage->Read(*path, whiteout::flakes::Wc3ArtTier::Classic, read)) return wf_http::Text(404, "not found", kShort);
         crow::response res(200);
         // By what was read: a `.tga` request can be answered with a `.dds`.
         wf_http::AddCommonHeaders(res, wf_http::MimeFor(read.actualExt), kImmutable);

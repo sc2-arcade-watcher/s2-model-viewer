@@ -35,6 +35,8 @@ const problem = computed(() => ({
     'no-textures': 'This device cannot show the game’s textures. Most phones cannot. Open this page on a computer to see the model. You can still search and copy model paths.',
     engine: 'The 3D view could not start. Reload the page to try again.',
 }[s.problem]));
+// Nothing on the stage yet. Starting the engine can freeze the page, so this has to make sense without moving.
+const starting = computed(() => !!props.name && !s.drawn && !problem.value && !props.notice && !s.failed);
 const playing = computed(() => (s.sequence >= 0 ? s.sequences[s.sequence] : ''));
 const label = computed(() => (props.name
     ? `3D view of ${props.name}${playing.value ? `, playing ${playing.value}` : ''}` : '3D view'));
@@ -80,7 +82,8 @@ function key(e: KeyboardEvent) {
       <canvas id="stage" ref="canvas" role="img" tabindex="0" :aria-label="label"
               class="absolute inset-0 size-full touch-none" @keydown="key" @pointerdown="hint = false"
               @wheel.passive="hint = false" />
-      <div v-if="s.loading" class="loading absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-line" aria-hidden="true" />
+      <p v-if="starting" class="pointer-events-none absolute inset-x-0 top-1/2 text-center text-muted" aria-hidden="true">Loading…</p>
+      <div v-else-if="s.loading" class="loading absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-line" aria-hidden="true" />
       <div v-if="problem || notice || s.failed" class="absolute inset-0 flex items-center justify-center bg-stage p-6">
         <div class="max-w-md space-y-3 text-center" role="alert">
           <template v-if="problem"><p>{{ problem }}</p></template>

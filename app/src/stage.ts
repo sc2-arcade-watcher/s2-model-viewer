@@ -45,6 +45,8 @@ export function createStage() {
         ready: false,
         problem: '' as Problem,
         loading: false,
+        /** There is a model to see: false until the first one, and while a new one's shaders compile. */
+        drawn: false,
         failed: false,
         sequences: [] as string[],
         sequence: -1,
@@ -66,6 +68,7 @@ export function createStage() {
     const live = shallowReactive({ viewer: null as Any, instance: null as Any });
     let source: Source | null = null;
     let request = 0;
+    let compiling = false;
 
     async function init(canvas: HTMLCanvasElement) {
         const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
@@ -75,10 +78,12 @@ export function createStage() {
         if (!adapter.features.has('texture-compression-bc')) { state.problem = 'no-textures'; return; }
         try {
             const engine = await import(/* @vite-ignore */ ENGINE_URL);
-            const viewer = new engine.WhiteoutViewer(canvas, { engineAssets: false, modelCache: 'default' });
+            const viewer = new engine.WhiteoutViewer(canvas, { engineAssets: false });
             viewer.setPathSolver((name: string) => source?.resolve(name) ?? null);
             viewer.cascUrl = (name: string) => source?.resolve(name) ?? null;
             viewer.cascDirectUrl = () => null;
+            // How many of a model's shaders the browser still compiles.
+            viewer.onProgress = (p: Any) => { if (p.phase === 'pipelines') compiling = !p.done; };
             await viewer.init();
             viewer.setFetchHooks({ missing });
             state.teamColours = engine.TEAM_COLORS.map((c: number[], i: number) =>
@@ -123,9 +128,15 @@ export function createStage() {
         state.failed = false;
         state.missing = [];
         try {
-            const model = await live.viewer.load(next.path, null, { animations: next.animations });
+            const animations = next.animations.map((name) => ({ name, bytes: fetchBytes(next.resolve(name)) }));
+            const model = await live.viewer.load(next.path);
             const instance = model._instances[0];
             instance.hide();
+            // One after the other, so that the animation list keeps the game's order.
+            for (const { name, bytes } of animations) {
+                const file = await bytes;
+                if (!file || !instance.attachAnimationFile(name, file)) console.warn(`Animations not loaded: ${name}`);
+            }
             await texturesOrTimeout();
             // Something else was picked while this one was loading.
             if (mine !== request) { instance.detach(); return; }
@@ -133,6 +144,7 @@ export function createStage() {
             remove();
             live.instance = instance;
             adopt(animation, next.portrait === true);
+            await firstPicture(mine);
         } catch (e) {
             if (mine !== request) return;
             console.error(e);
@@ -150,6 +162,29 @@ export function createStage() {
             if (loaded >= wanted) return;
             await new Promise(requestAnimationFrame);
         }
+    }
+
+    /** The file at `url`, or null. A model without one of its animation files is still worth showing. */
+    async function fetchBytes(url: string | null) {
+        try {
+            const response = url ? await fetch(url) : null;
+            return response?.ok ? new Uint8Array(await response.arrayBuffer()) : null;
+        } catch { return null; }
+    }
+
+    /**
+     * A model draws nothing while the browser compiles its shaders, which
+     * takes seconds the first time. Wait until there is something to see.
+     */
+    async function firstPicture(mine: number) {
+        // The engine asked for its next frame before this does, so it draws,
+        // and asks for the shaders, first.
+        await new Promise(requestAnimationFrame);
+        while (compiling && mine === request) {
+            state.drawn = false;
+            await new Promise(requestAnimationFrame);
+        }
+        if (mine === request) state.drawn = true;
     }
 
     function adopt(animation: string, portrait: boolean) {
