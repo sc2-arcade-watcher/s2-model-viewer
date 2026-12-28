@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Talvbot <talvbot@talv.space>
+Date: Mon, 28 Dec 2026 23:41:33 +0100
+Subject: [PATCH] WebViewer: leave the build folder's name out of wf-core.js
+
+Emscripten writes the full path of --pre-js into two comments. The published
+file named the folders of whoever built it, and its hash, and so BUILD_ID,
+changed with them.
+---
+ packages/whiteout-js-viewer/package-files.cmake | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/packages/whiteout-js-viewer/package-files.cmake b/packages/whiteout-js-viewer/package-files.cmake
+index f0b81a65..32e28c17 100644
+--- a/packages/whiteout-js-viewer/package-files.cmake
++++ b/packages/whiteout-js-viewer/package-files.cmake
+@@ -35,6 +35,15 @@ foreach(_bundle IN LISTS _bundles)
+     file(COPY "${BUNDLE_DIR}/${_bundle}.bls" DESTINATION "${_dir}")
+ endforeach()
+ 
++# Emscripten names each file it includes by its full path, in a comment. Keep
++# the name alone: the package then says nothing of the machine that built it,
++# and one source gives the same hash in every folder.
++file(READ "${PKG_DIR}/wf-core.js" _core)
++string(REGEX REPLACE "(\n// (end )?include: )[^\n]*[/\\\\]" "\\1" _named "${_core}")
++if(NOT _named STREQUAL _core)
++    file(WRITE "${PKG_DIR}/wf-core.js" "${_named}")
++endif()
++
+ set(_entries "")
+ set(_all "")
+ set(_files wf-core.wasm wf-core.js)
+-- 
+2.56.1
+
