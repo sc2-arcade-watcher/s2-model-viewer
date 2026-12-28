@@ -1,5 +1,7 @@
 #include "static_site.h"
 
+#include "sc2_index.h"
+
 #include <zlib.h>
 
 #include <cstdio>
@@ -34,9 +36,10 @@ std::uint64_t Hash(std::string_view in) {
 }
 
 std::shared_ptr<const StaticSite::File> StaticSite::Find(const std::string& relPath) {
-    // An absolute path ("//etc/passwd" on the wire) is refused along with "..":
-    // path's operator/ would drop the root for it.
-    if (relPath.find("..") != std::string::npos || relPath.find('\0') != std::string::npos ||
+    // The spelling is the key below, so a file held once per spelling would let
+    // anyone fill the memory. An absolute path ("//etc/passwd" on the wire) has
+    // an empty segment; path's operator/ would drop the root for it.
+    if (!HasPlainSegments(relPath) || relPath.find('\0') != std::string::npos ||
         fs::path(relPath).has_root_path())
         return nullptr;
     const fs::path path = root_ / relPath;

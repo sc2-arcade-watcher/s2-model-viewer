@@ -108,6 +108,9 @@ TEST_CASE("Static files carry a validator that follows their content", "[sc2serv
     REQUIRE_FALSE(site.Find("app"));
     REQUIRE_FALSE(site.Find("../wf_static_site_test/index.html"));
     REQUIRE_FALSE(site.Find((root / "index.html").string()));
+    // Each other spelling would be held as a file of its own.
+    for (const char* spelling : {"./index.html", "././index.html", "app//tiny.js", "app/./tiny.js", "app/../index.html"})
+        REQUIRE_FALSE(site.Find(spelling));
 
     REQUIRE(wf_sc2::StaticSite::IsPermanent("app/tiny.js", false));
     REQUIRE(wf_sc2::StaticSite::IsPermanent("whiteout-js-viewer/wf-core.wasm", true));

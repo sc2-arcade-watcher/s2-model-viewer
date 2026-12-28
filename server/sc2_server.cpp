@@ -93,6 +93,8 @@ std::string BuildTag(const std::string& root) {
     return tag.empty() ? tag : tag + "-r" + std::to_string(kServerRevision);
 }
 
+// Empty when the game's catalog cannot be read. Without it the index would lack
+// the external animations, and clients keep an index for good.
 std::string BuildIndexJson(const std::string& build, const std::string& sc2Dir,
                            const io::GameStorage& storage) {
     std::vector<std::string> listing;
@@ -104,8 +106,7 @@ std::string BuildIndexJson(const std::string& build, const std::string& sc2Dir,
     provider.SetInstallPath(sc2Dir);
     Sc2ModelCatalog catalog;
     catalog.SetContentProvider(&provider);
-    if (!catalog.Prewarm())
-        std::fprintf(stderr, "[wf_sc2_server] no model catalog: external animations are missing\n");
+    if (!catalog.Prewarm()) return {};
 
     const auto index = wf_sc2::BuildModelIndex(listing, [&](const std::string& model) {
         return catalog.AnimationsFor(ContentRef::FromPath(model));
@@ -123,7 +124,7 @@ std::string LoadOrBuildIndex(const Args& args, const std::string& build,
             return std::string(bytes->begin(), bytes->end());
 
     std::string json = BuildIndexJson(build, args.sc2Dir, storage);
-    if (!file.empty()) {
+    if (!file.empty() && !json.empty()) {
         // Written aside and renamed, so an interrupted run leaves no half file.
         std::error_code ec;
         fs::create_directories(file.parent_path(), ec);
@@ -233,6 +234,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::string indexJson = LoadOrBuildIndex(args, build, *storage);
+    if (indexJson.empty()) {
+        std::fprintf(stderr, "[wf_sc2_server] the game's model catalog cannot be read; is the install complete?\n");
+        return 1;
+    }
     // A few MB of near-identical paths that every visit starts with.
     const std::string indexGzip = wf_sc2::Gzip(indexJson, 9);
     wf_sc2::StaticSite site(fs::absolute(args.webRoot));
@@ -308,5 +313,7 @@ int main(int argc, char** argv) {
     std::printf("[wf_sc2_server] build %s, http://%s:%d/\n", build.c_str(), args.bind.c_str(), args.port);
     std::fflush(stdout);
     app.bindaddr(args.bind).port(static_cast<std::uint16_t>(args.port)).multithreaded().run();
-    return 0;
+    // run() also returns when the port is taken, having logged it.
+    // https://crowcpp.org/master/reference/classcrow_1_1_crow.html
+    return app.is_bound() ? 0 : 1;
 }

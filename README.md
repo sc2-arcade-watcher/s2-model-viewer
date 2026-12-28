@@ -38,8 +38,12 @@ Then `./setup.sh` fetches the engine and the app's packages.
 
 Run a release with `publish/wf_sc2_server --sc2-dir "<install>" --web-root publish/web --cache-dir <dir>`.
 
-WebGPU needs HTTPS or localhost. The server handles caching, compression and the content security policy; whatever
-terminates HTTPS in front of it should add `Strict-Transport-Security`.
+WebGPU needs HTTPS or localhost. The server handles caching, compression and the content security policy.
+
+**On a public host, put a proxy in front.** Alone, the server can be stopped by a few visitors who read slowly, and takes
+requests of any size. The proxy has to buffer answers, limit request bodies, terminate HTTPS and add
+`Strict-Transport-Security`: see [server/nginx.example.conf](server/nginx.example.conf). The game's version is read at
+the start, so restart the server after a game patch.
 
 ## Change the engine
 

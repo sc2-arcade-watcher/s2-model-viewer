@@ -67,6 +67,16 @@ void AppendJsonString(std::string& out, std::string_view s) {
 
 } // namespace
 
+bool HasPlainSegments(std::string_view path) {
+    for (std::size_t at = 0; at <= path.size();) {
+        const std::size_t end = std::min(path.find('/', at), path.size());
+        const std::string_view segment = path.substr(at, end - at);
+        if (segment.empty() || segment == "." || segment == "..") return false;
+        at = end + 1;
+    }
+    return true;
+}
+
 std::optional<std::string> AssetPathFromUrl(std::string_view urlTail) {
     auto path = PercentDecode(urlTail);
     if (!path) return std::nullopt;
@@ -75,13 +85,7 @@ std::optional<std::string> AssetPathFromUrl(std::string_view urlTail) {
         if (c == ':' || static_cast<unsigned char>(c) < 0x20) return std::nullopt;
         c = c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    for (std::size_t at = 0; at <= path->size();) {
-        const std::size_t end = std::min(path->find('/', at), path->size());
-        const std::string_view segment(path->data() + at, end - at);
-        if (segment.empty() || segment == "." || segment == "..") return std::nullopt;
-        at = end + 1;
-    }
-    if (!HasServedExtension(*path)) return std::nullopt;
+    if (!HasPlainSegments(*path) || !HasServedExtension(*path)) return std::nullopt;
     return path;
 }
 

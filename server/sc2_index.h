@@ -13,6 +13,10 @@
 
 namespace wf_sc2 {
 
+/// Whether every segment of a relative path is a name: none empty, `.` or
+/// `..`. So nothing climbs, and one file has one spelling.
+bool HasPlainSegments(std::string_view path);
+
 /// The storage path a request URL's tail names, lowercased with `/`
 /// separators, or nullopt when it must not be served: malformed escapes, a
 /// path that is absolute, mount-qualified or climbs, or a file that is not a
