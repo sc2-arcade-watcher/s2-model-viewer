@@ -23,6 +23,13 @@ if(EMSCRIPTEN OR S2MV_BUILD_SERVER)
         file(GLOB patches CONFIGURE_DEPENDS patches/*.patch)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${patches})
     endif()
+    if(NOT EMSCRIPTEN AND NOT MSVC)
+        # Some compilers target processors that fuse a multiplication with the addition after it (Ubuntu's amd64v3
+        # packages do). The engine's particle code compiles for those only when told that fusing is off.
+        # https://gcc.gnu.org/onlinedocs/gcc/Optimize-Options.html#index-ffp-contract
+        add_compile_options(-ffp-contract=off)
+        add_compile_definitions(CORNFLAKES_FP_CONTRACT_DISABLED)
+    endif()
     # Only what our own targets need of it gets built.
     add_subdirectory("${S2MV_ENGINE_DIR}" engine EXCLUDE_FROM_ALL)
 endif()
