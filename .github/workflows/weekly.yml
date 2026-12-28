@@ -1,0 +1,69 @@
+name: Weekly
+
+on:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # A release from nothing: no compiler cache, no Emscripten cache.
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          job: clean
+          emscripten: 'true'
+          cache: 'false'
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - run: ./setup.sh
+      - run: ./build.sh
+      - name: publish/ is complete
+        run: |
+          cd publish
+          if grep -rlF "$HOME" .; then echo 'These name folders of the machine that built them.'; exit 1; fi
+          test -x wf_sc2_server && test -s THIRD-PARTY-NOTICES.md
+          cd web
+          test -s index.html && test -s THIRD-PARTY-NOTICES.md
+          test -s whiteout-js-viewer/wf-core.wasm
+          test -n "$(find whiteout-js-viewer/shaders/webgpu -name '*.bls' -print -quit)"
+      - name: The server starts here, and says it has no game
+        run: |
+          code=0; out=$(publish/wf_sc2_server 2>&1) || code=$?
+          echo "$out"
+          test "$code" = 1 && grep -q 'no StarCraft II install found' <<< "$out"
+
+  # Whether our patches still fit the engine's newest commit. Reports only.
+  upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          pin=$(git rev-parse HEAD:engine)
+          git clone -q --filter=blob:none https://github.com/FernandoS27/WhiteoutFlakes.git upstream
+          cd upstream
+          {
+            echo "The pin \`$pin\` is $(git rev-list --count "$pin..HEAD") commits behind."
+            echo
+            echo '| Patch | On the newest commit |'
+            echo '| --- | --- |'
+            for p in ../patches/*.patch; do
+              if git apply --index "$p" 2> error; then result=fits
+              # Every error but the hunk positions, so a moved or removed file is named too.
+              else result="does not fit: $(sed -n '/^error: patch failed: /!s/^error: //p' error |
+                sed 's/: patch does not apply$//' | paste -sd ';')"; fi
+              echo "| $(basename "$p") | $result |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

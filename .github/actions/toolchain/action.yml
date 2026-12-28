@@ -1,0 +1,79 @@
+name: C++ toolchain
+description: The engine's sources and what builds them. Restores the compiler cache; the job saves it.
+
+inputs:
+  job:
+    description: Names this job's compiler cache
+    required: true
+  emscripten:
+    description: Also install Emscripten
+    default: 'false'
+  cache:
+    description: Restore caches
+    default: 'true'
+
+outputs:
+  cache-key:
+    description: Key to save ~/cxx-cache under; empty when caches are off
+    value: ${{ steps.cxx.outputs.cache-primary-key }}
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo apt-get update && sudo apt-get install -y ninja-build ccache zlib1g-dev
+        # Shallow first: setup.sh would fetch the engine's whole history.
+        git submodule update --init --depth 1 engine
+        ./setup.sh engine
+        echo "ENGINE=$(git rev-parse --short HEAD:engine)-$(git rev-parse --short HEAD:patches)" >> "$GITHUB_ENV"
+
+    # The release the engine's own CI uses (its appveyor.yml).
+    - shell: bash
+      env:
+        VERSION: '2026.10'
+        SHA256: e5db0d7b7fddec1ba11e5ab2079db6d706e0087e3e1a5fc9f88f00bb79e70b62
+      run: |
+        f=slang-$VERSION-linux-x86_64-glibc-2.28.tar.gz
+        curl -fsSLo "$RUNNER_TEMP/$f" "https://github.com/shader-slang/slang/releases/download/v$VERSION/$f"
+        echo "$SHA256  $RUNNER_TEMP/$f" | sha256sum -c
+        mkdir -p ~/slang && tar -xzf "$RUNNER_TEMP/$f" -C ~/slang
+        test -x ~/slang/bin/slangc
+        echo "SLANG_DIR=$HOME/slang" >> "$GITHUB_ENV"
+
+    # A new key each run, or a cache could never be updated.
+    # https://github.com/actions/cache/blob/main/tips-and-workarounds.md#update-a-cache
+    - id: cxx
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/cxx-cache
+        key: cxx-${{ inputs.job }}-${{ env.ENGINE }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          cxx-${{ inputs.job }}-${{ env.ENGINE }}-
+          cxx-${{ inputs.job }}-
+    - shell: bash
+      run: |
+        mkdir -p ~/cxx-cache/ccache ~/cxx-cache/emscripten
+        {
+          echo "CCACHE_DIR=$HOME/cxx-cache/ccache"
+          echo "CCACHE_MAXSIZE=1G"
+          echo "EM_CACHE=$HOME/cxx-cache/emscripten"
+        } >> "$GITHUB_ENV"
+
+    # Emscripten 5.0.7: older ports have another WebGPU callback signature.
+    - id: emsdk
+      if: inputs.emscripten == 'true' && inputs.cache == 'true'
+      uses: actions/cache@v6
+      with:
+        path: ~/emsdk
+        key: emsdk-5.0.7-${{ runner.os }}
+    - if: inputs.emscripten == 'true'
+      shell: bash
+      run: |
+        if [ ! -x ~/emsdk/upstream/emscripten/emcc ]; then
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git ~/emsdk
+          ~/emsdk/emsdk install 5.0.7
+          ~/emsdk/emsdk activate 5.0.7
+        fi
+        echo "EMSDK=$HOME/emsdk" >> "$GITHUB_ENV"
