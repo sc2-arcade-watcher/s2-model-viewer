@@ -32,7 +32,7 @@ const ORBIT_STEP_PX = 13;
 const REPEAT_ALL = 0;
 const AS_AUTHORED = 2;
 
-export type Problem = '' | 'no-webgpu' | 'no-textures' | 'engine';
+export type Problem = '' | 'no-webgpu' | 'no-textures' | 'engine' | 'stopped';
 
 // The engine is served beside the app rather than bundled: it is a WASM build
 // output of the engine's packages/whiteout-js-viewer.
@@ -68,6 +68,10 @@ export function createStage() {
     const live = shallowReactive({ viewer: null as Any, instance: null as Any });
     let source: Source | null = null;
     let request = 0;
+    /** Cancels the latest load's downloads. */
+    let cancel = new AbortController();
+    /** Loads still running, those replaced by a later one included. */
+    const running = new Set<Promise<void>>();
     let compiling = false;
 
     async function init(canvas: HTMLCanvasElement) {
@@ -84,6 +88,11 @@ export function createStage() {
             viewer.cascDirectUrl = () => null;
             // How many of a model's shaders the browser still compiles.
             viewer.onProgress = (p: Any) => { if (p.phase === 'pipelines') compiling = !p.done; };
+            viewer.onStopped = () => {
+                replaceLoad();
+                state.ready = state.loading = false;
+                state.problem = 'stopped';
+            };
             await viewer.init();
             viewer.setFetchHooks({ missing });
             state.teamColours = engine.TEAM_COLORS.map((c: number[], i: number) =>
@@ -116,48 +125,71 @@ export function createStage() {
         if (/\.(dds|tga|png)$/i.test(name) && !state.missing.includes(name)) state.missing.push(name);
     }
 
+    /** Make every load under way give up at its next step. */
+    function replaceLoad() {
+        cancel.abort();
+        cancel = new AbortController();
+        return ++request;
+    }
+
     /** Replace the model on screen. The old one stays until the new one is ready. */
     async function show(next: Source, animation = '') {
-        if (!live.viewer) return;
-        const mine = ++request;
-        // The two kinds can use one texture name for different files, and the
-        // engine keeps a texture while any model on screen uses its name.
-        if (source && source.kind !== next.kind) remove();
-        source = next;
+        if (!live.viewer || state.problem) return;
+        const mine = replaceLoad();
+        const load = replaceWith(next, animation, mine, cancel.signal);
+        running.add(load);
+        await load.finally(() => running.delete(load));
+    }
+
+    async function replaceWith(next: Source, animation: string, mine: number, signal: AbortSignal) {
         state.loading = true;
         state.failed = false;
         state.missing = [];
+        if (source && source.kind !== next.kind) {
+            // What a visitor's own model lacks must not be asked of the server,
+            // so let loads of one end before names go there.
+            if (source.kind === 'local') await Promise.allSettled(running);
+            if (mine !== request) return;
+            // The two kinds can use one texture name for different files, and the
+            // engine keeps a texture while any model on screen uses its name.
+            remove();
+        }
+        source = next;
+        let instance: Any = null;
         try {
-            const animations = next.animations.map((name) => ({ name, bytes: fetchBytes(next.resolve(name)) }));
+            const animations = next.animations.map((name) => ({ name, bytes: fetchBytes(next.resolve(name), signal) }));
             const model = await live.viewer.load(next.path);
-            const instance = model._instances[0];
+            instance = model._instances[0];
             instance.hide();
             // One after the other, so that the animation list keeps the game's order.
             for (const { name, bytes } of animations) {
                 const file = await bytes;
+                if (mine !== request) break;
                 if (!file || !instance.attachAnimationFile(name, file)) console.warn(`Animations not loaded: ${name}`);
             }
-            await texturesOrTimeout();
+            await texturesOrTimeout(mine);
             // Something else was picked while this one was loading.
-            if (mine !== request) { instance.detach(); return; }
+            if (mine !== request) { drop(instance); return; }
             instance.show();
             remove();
             live.instance = instance;
             adopt(animation, next.portrait === true);
             await firstPicture(mine);
         } catch (e) {
-            if (mine !== request) return;
-            console.error(e);
-            remove();
-            state.failed = true;
+            if (mine === request) {
+                console.error(e);
+                state.failed = true;
+                remove();
+            }
+            if (instance) drop(instance);
         } finally {
             if (mine === request) state.loading = false;
         }
     }
 
-    async function texturesOrTimeout() {
+    async function texturesOrTimeout(mine: number) {
         const end = performance.now() + REVEAL_MS;
-        while (performance.now() < end) {
+        while (performance.now() < end && mine === request) {
             const { wanted, loaded } = live.viewer.assetCounts();
             if (loaded >= wanted) return;
             await new Promise(requestAnimationFrame);
@@ -165,9 +197,9 @@ export function createStage() {
     }
 
     /** The file at `url`, or null. A model without one of its animation files is still worth showing. */
-    async function fetchBytes(url: string | null) {
+    async function fetchBytes(url: string | null, signal: AbortSignal) {
         try {
-            const response = url ? await fetch(url) : null;
+            const response = url ? await fetch(url, { signal }) : null;
             return response?.ok ? new Uint8Array(await response.arrayBuffer()) : null;
         } catch { return null; }
     }
@@ -200,8 +232,15 @@ export function createStage() {
         setCamera(portrait && state.cameras.length ? 0 : -1);
     }
 
+    /** Destroy an instance, and forget what it lacked. What the others lack is asked for again. */
+    function drop(instance: Any) {
+        instance?.detach();
+        state.missing = [];
+        live.viewer.forgetRemovedAssets();
+    }
+
     function remove() {
-        live.instance?.detach();
+        drop(live.instance);
         live.instance = null;
         state.sequences = [];
         state.sequence = -1;
@@ -210,10 +249,10 @@ export function createStage() {
 
     /** Leave the stage empty, dropping any load under way. */
     function clear() {
-        request++;
+        replaceLoad();
         state.loading = state.failed = false;
         state.missing = [];
-        if (live.viewer) remove();
+        if (live.viewer && !state.problem) remove();
     }
 
     function applySpeed() {

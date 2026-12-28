@@ -34,6 +34,7 @@ const problem = computed(() => ({
     'no-webgpu': 'This browser cannot show 3D models. Try a current version of Chrome, Edge, Firefox or Safari on a computer. You can still search and copy model paths.',
     'no-textures': 'This device cannot show the game’s textures. Most phones cannot. Open this page on a computer to see the model. You can still search and copy model paths.',
     engine: 'The 3D view could not start. Reload the page to try again.',
+    stopped: 'The 3D view stopped working. Reload the page to start it again.',
 }[s.problem]));
 // Nothing on the stage yet. Starting the engine can freeze the page, so this has to make sense without moving.
 const starting = computed(() => !!props.name && !s.drawn && !problem.value && !props.notice && !s.failed);

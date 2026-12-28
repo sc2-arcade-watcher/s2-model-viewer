@@ -6,15 +6,17 @@ Subject: [PATCH] WebViewer: restart, missing files and hosts without Warcraft
 
 restartSequence(), rotateBy(), assetCounts(), a hook for files nothing
 could supply, and engineAssets: false. dispose() frees the device.
+forgetRemovedAssets() ends the retries for models that have left, and
+onStopped() says that nothing more will be drawn.
 ---
- include/whiteout/flakes/actor_view.h          |  3 +++
+ include/whiteout/flakes/actor_view.h          |  3 +
  .../whiteout-js-viewer/native/exports.txt     |  1 +
- .../whiteout-js-viewer/native/wf_actor.cpp    |  7 ++++++
- packages/whiteout-js-viewer/wf-asset-pump.js  |  4 +++-
- packages/whiteout-js-viewer/wf-instance.js    |  6 +++++
- packages/whiteout-js-viewer/wf-viewer.js      | 24 +++++++++++++++++--
- src/public_api/renderer_api.cpp               |  4 ++++
- 7 files changed, 46 insertions(+), 3 deletions(-)
+ .../whiteout-js-viewer/native/wf_actor.cpp    |  7 +++
+ packages/whiteout-js-viewer/wf-asset-pump.js  | 27 +++++++--
+ packages/whiteout-js-viewer/wf-instance.js    |  6 ++
+ packages/whiteout-js-viewer/wf-viewer.js      | 56 ++++++++++++++++++-
+ src/public_api/renderer_api.cpp               |  4 ++
+ 7 files changed, 97 insertions(+), 7 deletions(-)
 
 diff --git a/include/whiteout/flakes/actor_view.h b/include/whiteout/flakes/actor_view.h
 index a06902f9..35a199dd 100644
@@ -61,20 +63,73 @@ index 2f617a1c..5f6c2b2f 100644
  int wf_actor_preferred_render_mode(WfRenderer* h, uint32_t actor) {
      if (!h) return 0;
 diff --git a/packages/whiteout-js-viewer/wf-asset-pump.js b/packages/whiteout-js-viewer/wf-asset-pump.js
-index 4b541be3..e45c0581 100644
+index 4b541be3..56263b9d 100644
 --- a/packages/whiteout-js-viewer/wf-asset-pump.js
 +++ b/packages/whiteout-js-viewer/wf-asset-pump.js
-@@ -178,7 +178,9 @@ export async function fetchAndApplyAsset(viewer, pathSolver, kind, subKind, relP
+@@ -177,8 +177,12 @@ async function fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath) {
+ export async function fetchAndApplyAsset(viewer, pathSolver, kind, subKind, relPath) {
      if (viewer._onFetchStart) viewer._onFetchStart(relPath);
      if (viewer._noteDependency) viewer._noteDependency(+1);
++    const epoch = viewer._assetEpoch;
      try {
 -        return await fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath);
 +        const outcome = await fetchAndApplyImpl(viewer, pathSolver, kind, subKind, relPath);
-+        if (outcome === FETCH_FAILED && viewer._onFetchMissing) viewer._onFetchMissing(relPath);
++        if (outcome === FETCH_FAILED && viewer._onFetchMissing && epoch === viewer._assetEpoch)
++            viewer._onFetchMissing(relPath);
 +        return outcome;
      } finally {
          if (viewer._noteDependency) viewer._noteDependency(-1);
          if (viewer._onFetchEnd) viewer._onFetchEnd(relPath);
+@@ -258,7 +262,8 @@ function enqueueNeed(viewer, kind, subKind, path, generation) {
+     viewer._assetQueue.push({ kind, subKind, path, dedupKey, generation, attempts: 0 });
+ }
+ 
+-function recordFailure(viewer, entry) {
++function recordFailure(viewer, entry, epoch) {
++    if (epoch !== viewer._assetEpoch) return; // forgotten while it was running
+     const info = viewer._failedAssets.get(entry.dedupKey) || entry;
+     info.attempts = (info.attempts || 0) + 1;
+     info.lastTryMs = performance.now();
+@@ -271,6 +276,7 @@ function recordFailure(viewer, entry) {
+ function fireFetch(viewer, entry) {
+     const { kind, subKind, path, dedupKey } = entry;
+     const rec = { wantedAgain: false, ok: false, startedMs: performance.now() };
++    const epoch = viewer._assetEpoch;
+     rec.promise = fetchAndApplyAsset(viewer, viewer._lazySolver, kind, subKind, path)
+         .then((result) => {
+             rec.ok = result === FETCH_OK;
+@@ -280,9 +286,9 @@ function fireFetch(viewer, entry) {
+             // never end.
+             if (result === FETCH_OK || result === FETCH_UNCLAIMED)
+                 viewer._failedAssets.delete(dedupKey);
+-            else recordFailure(viewer, entry);
++            else recordFailure(viewer, entry, epoch);
+         })
+-        .catch(() => { recordFailure(viewer, entry); })
++        .catch(() => { recordFailure(viewer, entry, epoch); })
+         .finally(() => {
+             viewer._inflightAssets.delete(dedupKey);
+             // A success applies to every slot on the path, including one
+@@ -316,6 +322,19 @@ function dispatchAssetQueue(viewer) {
+     }
+ }
+ 
++/// Forget everything wanted and not delivered, whoever wanted it. Returns
++/// whether there was anything. A fetch already running still delivers.
++export function forgetAssets(viewer) {
++    ensureQueues(viewer);
++    const any = viewer._failedAssets.size > 0 || viewer._assetQueue.length > 0
++        || viewer._inflightAssets.size > 0;
++    viewer._failedAssets.clear();
++    viewer._assetQueue.length = 0;
++    viewer._queuedKeys.clear();
++    viewer._assetEpoch = (viewer._assetEpoch || 0) + 1;
++    return any;
++}
++
+ /// Re-queue every asset that has failed, ignoring its backoff. For events
+ /// that invalidate a resolution failure rather than waiting one out — a
+ /// local directory picked, a load table attached, the art tier switched.
 diff --git a/packages/whiteout-js-viewer/wf-instance.js b/packages/whiteout-js-viewer/wf-instance.js
 index b6577619..a7200ce3 100644
 --- a/packages/whiteout-js-viewer/wf-instance.js
@@ -93,9 +148,18 @@ index b6577619..a7200ce3 100644
          if (this._handle) this._M._wf_actor_set_loop_mode(this._vh, this._handle, mode | 0);
          return this;
 diff --git a/packages/whiteout-js-viewer/wf-viewer.js b/packages/whiteout-js-viewer/wf-viewer.js
-index ec9727c6..6baea02c 100644
+index ec9727c6..7c9fe6d0 100644
 --- a/packages/whiteout-js-viewer/wf-viewer.js
 +++ b/packages/whiteout-js-viewer/wf-viewer.js
+@@ -5,7 +5,7 @@
+ import { Instance, Model, Scene, TEAM_COLORS, TEAM_COLOR_NAMES,
+          EFFECT_EXTENSIONS, isEffectPath,
+          MODEL_EXTENSIONS, isModelPath } from './wf-instance.js';
+-import { pumpAssetNeeds, retryFailedAssets } from './wf-asset-pump.js';
++import { pumpAssetNeeds, retryFailedAssets, forgetAssets } from './wf-asset-pump.js';
+ import { BOOT_FAMILIES, ENGINE_GROUPS, PhaseProgress, engineFileCount, familyBundles,
+          fetchEngineGroup, fetchShaders, packageUrl, putFiles } from './wf-prefetch.js';
+ import { cascContentsUrl, directUrl, hiveLookups, outsideDirectMod, requestName } from './hive-resolve.js';
 @@ -321,6 +321,9 @@ export class WhiteoutViewer {
          // `options.engineCache`: false keeps the engine files out of the
          // browser's Cache Storage (wf-prefetch.js, openEngineCache).
@@ -106,7 +170,17 @@ index ec9727c6..6baea02c 100644
          // `onProgress({ phase, loaded, total, done })`: phases `device`,
          // `core` (wasm bytes) and `shaders` during init(), `engine` (files,
          // which init() does not wait for), `model` (bytes, with its `src`)
-@@ -533,6 +536,7 @@ export class WhiteoutViewer {
+@@ -329,6 +332,9 @@ export class WhiteoutViewer {
+         // before it can draw it). `total` is 0 when unknown; `loaded` never
+         // decreases within a phase.
+         this.onProgress = null;
++        // `onStopped()`: the graphics device was lost, or a frame failed. The
++        // viewer draws nothing from then on.
++        this.onStopped = null;
+         // load() may begin before init() ends and waits on this; a setting
+         // made before the engine exists waits in `_early`. dispose() aborts
+         // the viewer's own fetches through `_abort`.
+@@ -533,6 +539,7 @@ export class WhiteoutViewer {
      // frame after it lands. A group of which nothing came is forgotten, so
      // the next call asks again.
      _engineGroup(name, { priority, progress } = {}) {
@@ -114,15 +188,40 @@ index ec9727c6..6baea02c 100644
          const mode = this._iblMode;
          const key = name === 'ibl' ? 'ibl' + mode : name;
          const have = this._engineGroups.get(key);
-@@ -610,6 +614,7 @@ export class WhiteoutViewer {
+@@ -610,7 +617,9 @@ export class WhiteoutViewer {
              console.error('[wf] uncaptured GPU error:', e.error);
          });
          device.lost.then((info) => {
 +            if (info.reason === 'destroyed') return; // by dispose()
              console.error('[wf] device lost:', info.reason, info.message);
++            this._stopped();
          });
          this._device = device;
-@@ -802,8 +807,10 @@ export class WhiteoutViewer {
+         trace('device ok');
+@@ -756,9 +765,22 @@ export class WhiteoutViewer {
+             pumpAssetNeeds(this);
+             if (prof) this._tickProfile(now, t0, t1, t2, elapsed);
+         };
++        const frame = this._loop;
++        this._loop = (now) => {
++            this._raf = 0;
++            // A frame that throws before it asks for the next one is the last.
++            try { frame(now); } finally { if (!this._raf && this._handle) this._stopped(); }
++        };
+         this._raf = requestAnimationFrame(this._loop);
+     }
+ 
++    // Nothing more will be drawn: tell the host, once.
++    _stopped() {
++        const tell = this.onStopped;
++        this.onStopped = null;
++        if (typeof tell === 'function') tell();
++    }
++
+     // How many render pipelines the browser is still compiling, reported as
+     // the `pipelines` phase when it changes.
+     _notePipelines() {
+@@ -802,8 +824,10 @@ export class WhiteoutViewer {
      // surfaces after load(). Returns one URL or a fallback chain.
      setPathSolver(solver) { this._lazySolver = solver; }
  
@@ -135,7 +234,27 @@ index ec9727c6..6baea02c 100644
          this._onFetchStart = typeof start === 'function' ? start : null;
          this._onFetchEnd   = typeof end   === 'function' ? end   : null;
      }
-@@ -1014,6 +1021,16 @@ export class WhiteoutViewer {
+@@ -919,6 +943,19 @@ export class WhiteoutViewer {
+         return n;
+     }
+ 
++    // Stop asking for files only removed models wanted, and ask again for what
++    // the others lack. Otherwise the retries go on for good, through whatever
++    // solver is set by then. Call after detaching a model.
++    forgetRemovedAssets() {
++        if (!this._handle) return;
++        const M = this._module;
++        M._wf_tick(this._handle, 0);           // lets go of what was detached
++        const drained = M._wf_assets_needs_count(this._handle); // and drops the needs not collected yet
++        if (!forgetAssets(this) && !drained) return;
++        M._wf_assets_retry_unloaded(this._handle);
++        pumpAssetNeeds(this);
++    }
++
+     // Live WebGPU CreateTexture+CreateBuffer bytes (deferred-delete
+     // excluded). `__hive.viewer.gpuBytes()` for leak-spotting.
+     gpuBytes() {
+@@ -1014,6 +1051,16 @@ export class WhiteoutViewer {
          return this._module._wf_camera_fit(this._handle, instance._handle, aspect,
                                             rest, sequence, follow ? 1 : 0) === 1;
      }
@@ -152,7 +271,7 @@ index ec9727c6..6baea02c 100644
      // Wheel-equivalent zoom in detent steps; positive pulls the camera in.
      // For on-screen +/- buttons, where there is no wheel to listen to.
      zoomBy(steps) {
-@@ -1056,6 +1073,9 @@ export class WhiteoutViewer {
+@@ -1056,6 +1103,9 @@ export class WhiteoutViewer {
              this._module._wf_destroy(this._handle);
              this._handle = 0;
          }

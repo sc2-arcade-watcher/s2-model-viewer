@@ -26,22 +26,33 @@ const s = stage.state;
 const groups = shallowRef<Group[]>([]);
 const listState = ref<'loading' | 'ready' | 'failed'>('loading');
 let assetUrl: (path: string) => string = () => '';
+let shownBuild = '';
 
 async function loadList() {
     listState.value = 'loading';
     try {
         const build = await fetchBuild();
         groups.value = groupModels(await fetchModels(build));
+        const first = !shownBuild;
+        shownBuild = build.build;
         assetUrl = (path) => assetUrlOn(build, path);
         listState.value = 'ready';
         go(parsePlace(new URL(location.href)), history.state);
         // A first visit starts among the units rather than in 22,000 models.
-        if (location.pathname === '/' && !location.search) filter.value = { ...NO_FILTER, category: 'units' };
+        if (first && location.pathname === '/' && !location.search) filter.value = { ...NO_FILTER, category: 'units' };
     } catch (e) {
         console.error(e);
         listState.value = 'failed';
     }
 }
+
+/** A game patch moves every address, so a page opened before it finds nothing: read the list again. */
+async function checkBuild() {
+    if (list.value !== 'game' || listState.value !== 'ready') return;
+    const now = await fetchBuild().catch(() => null);
+    if (now && now.build !== shownBuild && listState.value === 'ready') await loadList();
+}
+watch(() => s.failed || s.missing.length > 0, (lacking) => { if (lacking) void checkBuild(); });
 
 // ---- where we are ---------------------------------------------------------
 
@@ -315,7 +326,8 @@ function onKey(e: KeyboardEvent) {
     const run = act[e.key.length === 1 ? e.key.toLowerCase() : e.key];
     if (!run) return;
     e.preventDefault();
-    run();
+    // Held down, a key would start a load, or change the address, dozens of times a second.
+    if (!e.repeat) run();
 }
 function showSearch() {
     tab.value = 'models';
