@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Build the image from the last commit. Prints its name on the last line:
+#   deploy/stackctl <env> deploy "$(deploy/build-image | tail -n 1)"
+# S2MV_JOBS limits how many files each of the two compiles builds at once.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "Commit your changes first: the image is built from the last commit." >&2
+  exit 1
+fi
+revision="$(git rev-parse HEAD)"
+image="s2-model-viewer:s${revision:0:7}"
+# https://docs.docker.com/reference/cli/docker/buildx/build/ ("-": the context is a tar archive on stdin)
+git archive HEAD | docker build -f deploy/Dockerfile -t "$image" --build-arg "JOBS=${S2MV_JOBS:-}" \
+  --build-arg "ENGINE_REVISION=$(git rev-parse HEAD:engine)" --build-arg "REVISION=$revision" - >&2
+echo "$image"

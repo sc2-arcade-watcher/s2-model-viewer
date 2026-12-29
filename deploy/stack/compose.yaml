@@ -1,0 +1,75 @@
+# One environment of the viewer, run through deploy/stackctl, which sets STACK_IMAGE and STACK_GAME. The rest comes from
+# the environment's stack.env. The game folder is a path on the Docker engine's host, which may be another machine.
+name: ${STACK_PROJECT:?set STACK_PROJECT in stack.env}
+
+x-common: &common
+  image: ${STACK_IMAGE:?set by stackctl deploy}
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+services:
+  server:
+    <<: *common
+    networks: [inside]
+    # A large download waits in memory until nginx has it: 1 GB was full with 320 at once.
+    mem_limit: 1536m
+    labels:
+      app-ct.service: server
+    volumes:
+      - type: bind
+        source: ${GAME_DIR:?set GAME_DIR in stack.env}/${STACK_GAME:?set by stackctl deploy}
+        target: /game
+        read_only: true
+        # A missing folder is an error, not a new empty one.
+        # https://docs.docker.com/reference/compose-file/services/#volumes
+        bind: { create_host_path: false }
+      # The model index, made again when missing.
+      - cache:/var/lib/s2mv/cache
+    # The first start of a game version reads the game's catalog before it answers.
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, "http://127.0.0.1:8081/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      start_interval: 1s
+      retries: 4
+
+  proxy:
+    <<: *common
+    command: [/opt/s2mv/proxy.sh]
+    environment:
+      EDGE_ADDRESS: ${EDGE_ADDRESS:-}
+      EDGE_HEADER: ${EDGE_HEADER:-X-Forwarded-For}
+    networks: [inside, outside]
+    ports:
+      - ${STACK_LISTEN:?set STACK_LISTEN in stack.env}:8080
+    mem_limit: 256m
+    labels:
+      app-ct.service: proxy
+    tmpfs: ["/tmp:size=8m"]
+    volumes:
+      - proxy:/var/lib/s2mv/proxy
+    depends_on:
+      server: { condition: service_healthy }
+    # Through to the server, so it covers both.
+    healthcheck:
+      test: [CMD, curl, -fsS, -o, /dev/null, "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 1s
+      retries: 4
+
+networks:
+  # The server reaches nothing but nginx.
+  inside: { internal: true }
+  outside:
+
+volumes:
+  cache:
+  proxy:

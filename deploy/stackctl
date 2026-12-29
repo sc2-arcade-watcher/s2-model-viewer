@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Runs one environment of the viewer on a local or remote Docker engine. The compose file lives beside this script; each
+# environment's settings live outside git in $STACKCTL_HOME/s2-model-viewer/<env>/stack.env, with a history of deploys.
+set -euo pipefail
+
+stack_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)/stack"
+home_dir="${STACKCTL_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/stackctl}/s2-model-viewer"
+tools_image=ubuntu:26.04 # what the viewer's own image starts from
+
+die() { echo "stackctl: $*" >&2; exit 1; }
+note() { echo "stackctl: $*" >&2; }
+usage() {
+  cat <<TEXT
+Usage: stackctl <env> <command>
+
+  check                   Test the settings, the Docker engine and the game folder. Changes nothing.
+  game push [install]     Copy the game from an install on this machine (default: GAME_SOURCE) into a new folder
+                          on the target, named after the game's version. Serves nothing yet.
+  game list               The game versions on the target.
+  game use <version>      Serve another game version with the current image, like a deploy.
+  deploy <image> [version]
+                          Serve this image (default: with the current game version). When it does not come up
+                          healthy, the previous image and game version return.
+  rollback                Return to the image and game version before the current ones.
+  status                  What is deployed, what answers, and the last deploys.
+  compose <args>          Any docker compose command on this environment.
+
+Environments are folders in $home_dir/.
+Start one with a copy of $stack_dir/stack.env.example named stack.env.
+TEXT
+}
+
+[[ $# -ge 2 ]] || { usage; exit 0; }
+env_dir="$home_dir/$1"; command="$2"; shift 2
+stack_env="$env_dir/stack.env"; history="$env_dir/history"
+[[ -f "$stack_env" ]] || die "missing $stack_env (template: $stack_dir/stack.env.example)"
+
+# Read literally, without the shell. The last one wins, and quotes around it are dropped.
+setting() {
+  local value; value="$(sed -n "s/^$1=//p" "$stack_env" | tail -n 1)"
+  if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then value="${BASH_REMATCH[1]}"; fi
+  printf '%s' "$value"
+}
+context="$(setting STACK_DOCKER_CONTEXT)"; game_dir="$(setting GAME_DIR)"
+[[ "$game_dir" == /* ]] || die "GAME_DIR in $stack_env must be a full path"
+
+dk() { docker ${context:+--context "$context"} "$@"; }
+# https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/
+compose() { dk compose --project-directory "$stack_dir" --env-file "$stack_env" -f "$stack_dir/compose.yaml" "$@"; }
+
+# History lines: time, ok or failed, image, game version. What runs is the last one that was ok.
+current() { [[ ! -f "$history" ]] || awk -F'\t' '$2 == "ok" { now = $3 " " $4 } END { print now }' "$history"; }
+previous() {
+  [[ ! -f "$history" ]] || awk -F'\t' '$2 == "ok" { was[++n] = $3 " " $4 }
+    END { for (i = n - 1; i > 0; i--) if (was[i] != was[n]) { print was[i]; exit } }' "$history"
+}
+record() { printf '%s\t%s\t%s\t%s\n' "$(date -u +%FT%TZ)" "$1" "$2" "$3" >> "$history"; }
+read -r image_now game_now <<< "$(current)" || true
+# Compose wants both for every command, also before the first deploy.
+export STACK_IMAGE="${image_now:-none-yet}" STACK_GAME="${game_now:-none-yet}"
+
+# Run a script on the target with GAME_DIR as /games: <user> <script> [args]. --mount fails when the folder is missing.
+# https://docs.docker.com/engine/storage/bind-mounts/#syntax
+on_games() {
+  dk run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --user "$1" \
+    --mount "type=bind,src=$game_dir,dst=/games" "$tools_image" bash -euo pipefail -c "$2" bash "${@:3}"
+}
+games() { on_games 0:0 'ls -1 /games'; }
+has_game() { grep -qxF -- "$1" <<< "$(games)"; }
+
+# The version of the install's active entry.
+install_version() {
+  awk -F'|' 'NR == 1 { for (i = 1; i <= NF; i++) { split($i, name, "!"); col[name[1]] = i } next }
+    $col["Active"] == 1 { print $col["Version"]; exit }' "$1/.build.info"
+}
+
+# <owner> <version> <why>
+abandon_push() {
+  # shellcheck disable=SC2016 # expanded on the target
+  on_games "$1" 'rm -rf "/games/.partial-$1"' "$2" || note "could not remove $game_dir/.partial-$2"
+  die "$3; push again"
+}
+game_push() {
+  local from="$1" version owner info size parts=(.build.info SC2Data/data SC2Data/config)
+  for part in "${parts[@]}"; do [[ -e "$from/$part" ]] || die "no $part in '$from'; is it a StarCraft II install?"; done
+  info="$(cat "$from/.build.info")"; version="$(install_version "$from")"
+  [[ "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "cannot read the game's version from $from/.build.info"
+  if has_game "$version"; then note "$version is already in $game_dir"; return; fi
+  size="$(cd "$from" && find "${parts[@]}" -type f -printf '%s\n' | awk '{ n++; s += $1 } END { printf "%d files, %.0f bytes", n, s }')"
+  note "copying $version to $game_dir: $size"
+  owner="$(on_games 0:0 'stat -c %u:%g /games')"
+  # Under a hidden name until it is complete. tar fails when a file changes while it reads.
+  # shellcheck disable=SC2016 # expanded on the target
+  tar -C "$from" -cf - "${parts[@]}" |
+    on_games "$owner" 'rm -rf "/games/.partial-$1"; mkdir "/games/.partial-$1"; tar -C "/games/.partial-$1" --no-same-owner -xf -' "$version" ||
+    abandon_push "$owner" "$version" "the copy failed"
+  [[ "$info" == "$(cat "$from/.build.info")" ]] || abandon_push "$owner" "$version" "the game was updated during the copy"
+  # shellcheck disable=SC2016
+  on_games "$owner" 'cd "/games/.partial-$1"; chmod -R a+rX .
+    got="$(find . -type f -printf "%s\n" | awk "{ n++; s += \$1 } END { printf \"%d files, %.0f bytes\", n, s }")"
+    [ "$got" = "$2" ] || { echo "arrived: $got, expected: $2" >&2; exit 1; }
+    mv -T "/games/.partial-$1" "/games/$1"' "$version" "$size" || abandon_push "$owner" "$version" "the copy is not complete"
+  note "$version is ready: stackctl <env> game use $version"
+}
+
+# Copied from this machine's engine when the target lacks it: the images are in no registry.
+provide_image() {
+  dk image inspect "$1" > /dev/null 2>&1 && return
+  docker image inspect "$1" > /dev/null 2>&1 || die "no image $1 here; build it with deploy/build-image"
+  note "copying $1 to $context"; docker save "$1" | dk load >&2
+}
+
+answers() { compose exec -T proxy curl -fsS --max-time 5 "http://127.0.0.1:8080$1"; }
+# Both containers healthy on this image, and through nginx the page and the right game version.
+serving() {
+  local service id build
+  for service in server proxy; do
+    id="$(compose ps -q "$service")" && [[ -n "$id" ]] || return 1
+    [[ "$(dk inspect -f '{{.State.Health.Status}} {{.Image}}' "$id")" == "healthy $1" ]] || return 1
+  done
+  answers / > /dev/null || return 1
+  build="$(answers /v1/build.json | jq -r .build)" || return 1
+  # 5.0.16.97563 answers as B97563-r2: the build by the game's own data, and the server's revision.
+  [[ "$build" =~ [^0-9]"${STACK_GAME##*.}"-r[0-9]+$ ]] || { note "the server reports game version $build, not $STACK_GAME"; return 1; }
+}
+switch() {
+  local image_id _
+  export STACK_IMAGE="$1" STACK_GAME="$2"
+  image_id="$(dk image inspect -f '{{.Id}}' "$1")" || return 1
+  # https://docs.docker.com/reference/cli/docker/compose/up/ (--wait: until healthy)
+  compose up -d --wait --wait-timeout "${STACKCTL_READY_SECONDS:-180}" || return 1
+  for _ in 1 2 3; do sleep 3; serving "$image_id" || return 1; done
+}
+
+deploy() {
+  local image="$1" game="$2"
+  [[ -n "$game" ]] || die "which game version? $(games | paste -sd ' ')"
+  has_game "$game" || die "no $game in $game_dir; there is: $(games | paste -sd ' ')"
+  provide_image "$image"
+  if switch "$image" "$game"; then record ok "$image" "$game"; note "serving $image with game $game"; return; fi
+  record failed "$image" "$game"
+  compose logs --tail 30 >&2 || true
+  if [[ -z "$image_now" ]]; then compose down >&2 || true; die "$image with game $game did not come up; stopped it"; fi
+  note "$image with game $game did not come up; returning to $image_now with game $game_now"
+  switch "$image_now" "$game_now" || die "returning failed too; nothing healthy is running"
+  record ok "$image_now" "$game_now"
+  die "still on $image_now with game $game_now"
+}
+
+one_at_a_time() { exec 9> "$env_dir/.lock"; flock -n 9 || die "another stackctl is changing this environment"; }
+
+case "$command ${1:-}" in
+  "check "*)
+    compose config -q; note "settings: fine"
+    engine="$(dk version -f '{{.Server.Version}}')"; note "Docker engine: $engine${context:+ ($context)}"
+    there="$(games)" || die "cannot read GAME_DIR $game_dir on the target"
+    note "game versions in $game_dir: ${there//$'\n'/ }"
+    from="$(setting GAME_SOURCE)"
+    if [[ -f "$from/.build.info" ]]; then note "install in $from: $(install_version "$from")"; else note "no install at GAME_SOURCE '$from'; only \`game push\` needs one"; fi
+    ;;
+  "game push") one_at_a_time; game_push "${2:-$(setting GAME_SOURCE)}" ;;
+  "game list") games ;;
+  "game use")
+    [[ $# -eq 2 ]] || die "game use <version>"; [[ -n "$image_now" ]] || die "nothing is deployed yet; use deploy"
+    one_at_a_time; deploy "$image_now" "$2" ;;
+  "deploy "*) [[ $# -eq 1 || $# -eq 2 ]] || die "deploy <image> [version]"; one_at_a_time; deploy "$1" "${2:-$game_now}" ;;
+  "rollback "*)
+    one_at_a_time; read -r image game <<< "$(previous)" || true
+    [[ -n "$image" ]] || die "nothing earlier in $history"
+    note "rolling back to $image with game $game"; deploy "$image" "$game" ;;
+  "status "*)
+    note "deployed: ${image_now:-nothing}${game_now:+ with game $game_now}"
+    if [[ -n "$image_now" ]]; then
+      compose ps; note "answers: $(answers /v1/build.json || echo no)"; tail -n 5 "$history"
+    fi ;;
+  "compose "*) compose "$@" ;;
+  *) usage >&2; exit 1 ;;
+esac

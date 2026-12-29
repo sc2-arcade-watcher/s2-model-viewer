@@ -14,6 +14,7 @@ Web app for browsing StarCraft II's models in 3D, or opening your own `.m3`, `.m
 | `server/` | `wf_sc2_server`: reads a StarCraft II install, serves its files, a model index and the page (C++, Crow) |
 | `engine/` | Submodule: [WhiteoutFlakes](https://github.com/FernandoS27/WhiteoutFlakes). The server links it; its `packages/whiteout-js-viewer` is the browser engine |
 | `patches/` | Our changes to the engine, applied by CMake |
+| `deploy/` | A container image with the server, the page and nginx, and `stackctl`, which runs it |
 
 ## Set up
 
@@ -40,10 +41,30 @@ Run a release with `publish/wf_sc2_server --sc2-dir "<install>" --web-root publi
 
 WebGPU needs HTTPS or localhost. The server handles caching, compression and the content security policy.
 
-**On a public host, put a proxy in front.** Alone, the server can be stopped by a few visitors who read slowly, and takes
+**On a public host, put a proxy in front** (the image under [Deploy](#deploy) has one). Alone, the server can be stopped by a few visitors who read slowly, and takes
 requests of any size. The proxy has to buffer answers, limit request bodies, terminate HTTPS and add
 `Strict-Transport-Security`: see [server/nginx.example.conf](server/nginx.example.conf). The game's version is read at
 the start, so restart the server after a game patch.
+
+## Deploy
+
+Needs Docker with Compose, and jq. The settings of each environment stay outside the repository, in
+`~/.config/stackctl/s2-model-viewer/<env>/stack.env`: copy [stack.env.example](deploy/stack/stack.env.example) there and
+set the address, `GAME_DIR` (where the server's copy of the game is kept) and `GAME_SOURCE` (the install to copy from).
+Then, for an environment named `dev`:
+
+```sh
+deploy/stackctl dev check
+deploy/stackctl dev game push                            # copies the game, 29 GB; prints its version
+image=$(deploy/build-image | tail -n 1)                  # from the last commit; compiles everything the first time
+deploy/stackctl dev deploy "$image" <game version>       # later without the version, to keep the current one
+```
+
+A deploy that does not come up healthy puts the previous image and game version back; `rollback` does so on request.
+After a game patch: `game push`, then `game use <version>`. Old versions in `GAME_DIR` are yours to delete.
+
+With `STACK_DOCKER_CONTEXT` set, all this happens on another machine's Docker engine. The site answers over plain HTTP:
+put it behind a proxy that terminates HTTPS, and name that proxy in `EDGE_ADDRESS`.
 
 ## Change the engine
 
