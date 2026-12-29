@@ -12,7 +12,7 @@ const colours = computed(() => (more.value || s.team >= FIRST_COLOURS ? s.teamCo
 </script>
 
 <template>
-  <div class="space-y-4 border-t border-line p-4 max-md:border-t-0">
+  <div class="space-y-4 border-t border-line p-4 narrow:border-t-0">
     <section>
       <h2 class="title mb-1.5">Team colour</h2>
       <div class="flex flex-wrap" role="group" aria-label="Team colour">

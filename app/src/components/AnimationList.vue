@@ -26,9 +26,9 @@ const shown = computed(() => {
     <ul v-else class="min-h-0 flex-1 overflow-y-auto pb-2">
       <li v-for="s in shown" :key="s.index" class="group flex border-l-2 hover:bg-selected"
           :class="s.index === current ? 'border-link bg-selected' : 'border-transparent'">
-        <button type="button" class="h-9 min-w-0 flex-1 truncate pl-3.5 text-left max-md:h-11" :title="s.name"
+        <button type="button" class="h-9 min-w-0 flex-1 truncate pl-3.5 text-left narrow:h-11" :title="s.name"
                 :aria-current="s.index === current ? 'true' : undefined" @click="emit('play', s.index)">{{ s.name }}</button>
-        <button type="button" class="px-3 text-[13px] text-muted hover:text-ink md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+        <button type="button" class="px-3 text-[13px] text-muted hover:text-ink wide:opacity-0 wide:group-hover:opacity-100 wide:focus-visible:opacity-100"
                 :aria-label="`Copy name: ${s.name}`" @click="emit('copy', s.name, 'Name')">Copy</button>
       </li>
       <li v-if="!shown.length" class="px-4 text-muted">No animation matches “{{ filter }}”.</li>

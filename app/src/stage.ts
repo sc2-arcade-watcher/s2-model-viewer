@@ -27,6 +27,8 @@ export const BACKGROUNDS = [
 const REVEAL_MS = 400;
 /** The engine turns 0.02 radians per pixel of drag. */
 const ORBIT_STEP_PX = 13;
+/** The engine's 16 steps for a notch of a mouse wheel, which browsers report as 100 pixels. */
+const WHEEL_STEPS_PER_PX = 16 / 100;
 
 /** The engine's loop modes: a one-shot such as Death repeats, or stops at its end. */
 const REPEAT_ALL = 0;
@@ -73,6 +75,7 @@ export function createStage() {
     /** Loads still running, those replaced by a later one included. */
     const running = new Set<Promise<void>>();
     let compiling = false;
+    let unscrolled = 0;
 
     async function init(canvas: HTMLCanvasElement) {
         const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
@@ -170,6 +173,10 @@ export function createStage() {
             await texturesOrTimeout(mine);
             // Something else was picked while this one was loading.
             if (mine !== request) { drop(instance); return; }
+            // The engine takes any bytes for a model. One with no animation and no size has nothing to show.
+            if (next.kind === 'local' && !instance.getSequences().length && !live.viewer.fitCamera(instance)) {
+                throw new Error(`Not a model, or a damaged one: ${next.path}`);
+            }
             instance.show();
             remove();
             live.instance = instance;
@@ -296,13 +303,20 @@ export function createStage() {
     }
     function fit() { setCamera(-1); }
     function zoom(steps: number) { live.viewer?.zoomBy(steps * 60); }
+    /** Zoom as a wheel turned by this many pixels does, keeping what is less than a step for the next call. */
+    function scroll(pixels: number) {
+        unscrolled -= pixels * WHEEL_STEPS_PER_PX;
+        const steps = Math.trunc(unscrolled);
+        unscrolled -= steps;
+        if (steps) live.viewer?.zoomBy(steps);
+    }
     function orbit(x: number, y: number) { live.viewer?.rotateBy(x * ORBIT_STEP_PX, y * ORBIT_STEP_PX); }
     /** Ask again for everything still missing, after more files were added. */
     function retry() { state.missing = []; live.viewer?.retryUnloadedAssets(); }
 
     return {
         state, init, show, clear, play, setPlaying, setSpeed, setLoop, setTeam, setBackground, setGrid,
-        setCamera, fit, zoom, orbit, retry,
+        setCamera, fit, zoom, scroll, orbit, retry,
     };
 }
 export type Stage = ReturnType<typeof createStage>;

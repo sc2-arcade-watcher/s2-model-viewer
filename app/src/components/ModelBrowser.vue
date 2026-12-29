@@ -31,24 +31,25 @@ function setCategory(category: CategoryId | '') { set({ category, sub: '' }); }
 </script>
 
 <template>
-  <div class="flex min-h-0 flex-1 flex-col">
-    <div class="space-y-2 border-b border-line p-3">
+  <!-- Where the list has little room left, the filters scroll away above it. -->
+  <div class="flex min-h-0 flex-1 flex-col narrow:overflow-y-auto">
+    <div class="shrink-0 space-y-2 border-b border-line p-3">
       <input ref="input" type="search" class="field" placeholder="Search models, for example marine"
              aria-label="Search models" :value="filter.query" autocomplete="off" spellcheck="false"
              @input="set({ query: ($event.target as HTMLInputElement).value })"
              @keydown.esc.prevent="set({ query: '' })">
-      <div class="flex gap-1.5 overflow-x-auto pb-1 md:flex-wrap" role="group" aria-label="Category">
+      <div class="flex gap-1.5 overflow-x-auto pb-1 wide:flex-wrap" role="group" aria-label="Category">
         <button type="button" class="chip" :aria-pressed="!filter.category" @click="setCategory('')">All</button>
         <button v-for="c in CATEGORIES" :key="c.id" type="button" class="chip" :aria-pressed="filter.category === c.id"
                 @click="setCategory(filter.category === c.id ? '' : c.id)">{{ c.label }}</button>
       </div>
-      <div v-if="subs.length" class="flex gap-1.5 overflow-x-auto pb-1 md:max-h-20 md:flex-wrap md:overflow-y-auto"
+      <div v-if="subs.length" class="flex gap-1.5 overflow-x-auto pb-1 wide:max-h-20 wide:flex-wrap wide:overflow-y-auto"
            role="group" aria-label="Group">
         <button v-for="s in subs" :key="s.id" type="button" class="chip h-7 px-2.5" :aria-pressed="filter.sub === s.id"
                 @click="set({ sub: filter.sub === s.id ? '' : s.id })">{{ s.label }}</button>
       </div>
       <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
-        <select class="h-8 border border-line bg-page px-2" aria-label="Game" :value="filter.game"
+        <select class="h-8 border border-line bg-page px-2 pointer-coarse:text-base" aria-label="Game" :value="filter.game"
                 @change="set({ game: ($event.target as HTMLSelectElement).value as Game })">
           <option value="">All games</option>
           <option value="sc2">StarCraft II</option>
@@ -61,8 +62,8 @@ function setCategory(category: CategoryId | '') { set({ category, sub: '' }); }
         </label>
       </div>
     </div>
-    <p class="px-4 py-2 text-[13px] text-muted" role="status">{{ count }}</p>
-    <ModelList v-if="result.groups.length" :groups="result.groups" :selected="selected" label="Models"
+    <p class="shrink-0 px-4 py-2 text-[13px] text-muted" role="status">{{ count }}</p>
+    <ModelList v-if="result.groups.length" class="narrow:min-h-40" :groups="result.groups" :selected="selected" label="Models"
                @select="(g, k) => emit('select', g, k)" @leave="emit('leave')" />
     <div v-else class="space-y-3 px-4">
       <p>No models match “{{ filter.query }}”{{ scope }}.</p>

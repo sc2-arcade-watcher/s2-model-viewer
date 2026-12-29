@@ -3,7 +3,6 @@
 /* Colours and type follow sc2arcade.com so the viewer can be embedded there. */
 @theme {
   --breakpoint-*: initial;
-  --breakpoint-md: 960px;
   --font-sans: "Roboto", sans-serif;
   --color-page: #061024;
   --color-panel: #0b1a36;
@@ -17,6 +16,11 @@
   --color-action-ink: #220b00;
   --color-warn: #ffc02e;
 }
+
+/* Three columns need width and height; a phone on its side has only the first. */
+@custom-variant wide { @media (width >= 960px) and (height >= 500px) { @slot; } }
+@custom-variant narrow { @media (width < 960px) or (height < 500px) { @slot; } }
+@custom-variant low { @media (height < 500px) and (orientation: landscape) { @slot; } }
 
 @layer base {
   html, body, #app { height: 100%; }
@@ -32,7 +36,8 @@
   .btn-action { @apply inline-flex h-10 items-center justify-center bg-action px-4 font-medium whitespace-nowrap text-action-ink hover:brightness-110; }
   .chip { @apply inline-flex h-9 shrink-0 items-center rounded-full border border-line px-3 text-[13px] text-muted hover:text-ink; }
   .chip[aria-pressed="true"] { @apply border-link bg-selected text-ink; }
-  .field { @apply h-10 w-full border border-line bg-page px-3 placeholder:text-muted; }
+  /* 16px on touch screens: iPhones zoom the page into a field with smaller letters. */
+  .field { @apply h-10 w-full border border-line bg-page px-3 placeholder:text-muted pointer-coarse:text-base; }
   .swatch { @apply size-9 border-2 border-transparent bg-clip-content p-0.5; }
   .swatch[aria-pressed="true"] { @apply border-link; }
   .tag { @apply rounded-full border border-line px-2 text-[11px]/4 whitespace-nowrap text-muted; }

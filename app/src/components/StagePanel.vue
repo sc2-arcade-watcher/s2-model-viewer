@@ -31,7 +31,7 @@ onMounted(() => { void props.stage.init(canvas.value!); });
 
 const problem = computed(() => ({
     '': '',
-    'no-webgpu': 'This browser cannot show 3D models. Try a current version of Chrome, Edge, Firefox or Safari on a computer. You can still search and copy model paths.',
+    'no-webgpu': 'This browser cannot show 3D models. Try a current version of Chrome, Edge or Safari on a computer, or Firefox on Windows or a newer Mac. You can still search and copy model paths.',
     'no-textures': 'This device cannot show the game’s textures. Most phones cannot. Open this page on a computer to see the model. You can still search and copy model paths.',
     engine: 'The 3D view could not start. Reload the page to try again.',
     stopped: 'The 3D view stopped working. Reload the page to start it again.',
@@ -59,6 +59,21 @@ function key(e: KeyboardEvent) {
     e.preventDefault();
     hint.value = false;
 }
+
+/**
+ * Zoom by the distance scrolled. The engine's own listener takes every event for
+ * a full step of a mouse wheel, and a touchpad sends dozens of small ones.
+ * https://developer.mozilla.org/en-US/docs/Web/API/WheelEvent/deltaMode
+ */
+function wheel(e: WheelEvent) {
+    if (e.target !== canvas.value) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const unit = [1, 100 / 3, 800][e.deltaMode] ?? 1;
+    // Browsers report a pinch on a touchpad as Ctrl and a wheel, in much smaller numbers.
+    props.stage.scroll(e.deltaY * unit * (e.ctrlKey ? 10 : 1));
+    hint.value = false;
+}
 </script>
 
 <template>
@@ -68,7 +83,7 @@ function key(e: KeyboardEvent) {
         <h1 class="truncate text-lg/6 font-medium" :title="name">{{ name || 'No model open' }}</h1>
         <div v-if="path" class="flex items-center gap-2">
           <code class="truncate font-mono text-xs/4 text-muted" :title="path">{{ path }}</code>
-          <button type="button" class="shrink-0 text-[13px]/4 text-link hover:underline"
+          <button type="button" class="-my-1 shrink-0 py-1 text-[13px]/4 text-link hover:underline"
                   @click="emit('copy', path, 'Path')">Copy path</button>
         </div>
       </div>
@@ -78,11 +93,10 @@ function key(e: KeyboardEvent) {
       </button>
     </header>
 
-    <div class="relative min-h-0 flex-1">
+    <div class="relative min-h-0 flex-1" @wheel.capture="wheel">
       <!-- Absolute, so the engine's resizing of the canvas never moves the layout it is measured from. -->
       <canvas id="stage" ref="canvas" role="img" tabindex="0" :aria-label="label"
-              class="absolute inset-0 size-full touch-none" @keydown="key" @pointerdown="hint = false"
-              @wheel.passive="hint = false" />
+              class="absolute inset-0 size-full touch-none" @keydown="key" @pointerdown="hint = false" />
       <p v-if="starting" class="pointer-events-none absolute inset-x-0 top-1/2 text-center text-muted" aria-hidden="true">Loading…</p>
       <div v-else-if="s.loading" class="loading absolute inset-x-0 top-0 h-0.5 overflow-hidden bg-line" aria-hidden="true" />
       <div v-if="problem || notice || s.failed" class="absolute inset-0 flex items-center justify-center bg-stage p-6">
@@ -100,7 +114,7 @@ function key(e: KeyboardEvent) {
       </div>
       <template v-else-if="s.ready">
         <p v-if="hint && name" class="pointer-events-none absolute inset-x-0 top-3 text-center text-[13px] text-muted">
-          Drag to rotate, scroll to zoom
+          Drag to rotate, <span class="pointer-coarse:hidden">scroll</span><span class="hidden pointer-coarse:inline">pinch</span> to zoom
         </p>
         <div class="absolute right-3 bottom-3 flex">
           <button type="button" class="btn w-10 px-0 text-lg" aria-label="Zoom out" title="Zoom out" @click="stage.zoom(-1)">−</button>
@@ -130,10 +144,10 @@ function key(e: KeyboardEvent) {
       </ul>
     </div>
 
-    <div v-if="s.sequences.length" class="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-4 py-2">
+    <div v-if="s.sequences.length" class="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-4 py-2 max-[359px]:gap-x-2">
       <button type="button" class="btn w-20" title="Space" @click="stage.setPlaying(!s.playing)">{{ s.playing ? 'Pause' : 'Play' }}</button>
       <button v-if="!s.loop" type="button" class="btn" @click="stage.play(s.sequence)">Replay</button>
-      <span class="min-w-0 flex-1 truncate" :title="playing">{{ playing }}</span>
+      <span class="min-w-0 flex-1 truncate max-[359px]:hidden" :title="playing">{{ playing }}</span>
       <label class="flex h-10 items-center gap-2" title="Off: attacks and deaths stop at their end, as in the game">
         <input type="checkbox" :checked="s.loop" @change="stage.setLoop(($event.target as HTMLInputElement).checked)"> Loop
       </label>

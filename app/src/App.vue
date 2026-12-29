@@ -225,13 +225,16 @@ function addFiles(picked: PickedFile[]) {
     menu.value?.removeAttribute('open');
     if (!picked.length) return;
     files.add(picked);
+    // Kept for the model they belong to, which may come next.
+    if (!files.models().length) { say('No .m3 model in these files.'); return; }
     localGroups.value = groupModels(files.models().map((path) => ({ path, animations: files.animationsFor(path) })));
-    const wanted = localModel.value?.model.path ?? picked.map((p) => p.path.toLowerCase()).find((p) => p.endsWith('.m3'));
+    // What was just picked is what they want to see, unless it only adds to the model on screen.
+    const shown = localModel.value?.model.path;
+    const chosen = picked.map((p) => p.path.toLowerCase()).filter((p) => p.endsWith('.m3'));
+    const wanted = shown && (!chosen.length || chosen.includes(shown)) ? shown : chosen[0];
     const all = localGroups.value.flatMap((group) => group.models.map((model) => ({ group, model })));
     const it = all.find((x) => x.model.path === wanted) ?? all[0];
-    if (it) { openLocal(it); return; }
-    list.value = 'local';
-    say('No .m3 model in these files.');
+    if (it) openLocal(it);
 }
 function onPick(e: Event) {
     const input = e.target as HTMLInputElement;
@@ -309,9 +312,9 @@ const about = ref<HTMLDialogElement>();
 function onKey(e: KeyboardEvent) {
     if (e.ctrlKey || e.metaKey || e.altKey || about.value?.open) return;
     const on = e.target as HTMLElement;
-    if (on.closest('input, select, textarea')) return;
-    // On a button or link, Space is that control's own.
-    if (e.key === ' ' && on.closest('button, a, summary')) return;
+    if (on.closest('select, textarea, input:not([type=checkbox])')) return;
+    // On a button, link or checkbox, Space is that control's own.
+    if (e.key === ' ' && on.closest('button, a, summary, input')) return;
     const act: Record<string, () => void> = {
         '/': () => { showSearch(); },
         ' ': () => stage.setPlaying(!s.playing),
@@ -369,25 +372,25 @@ onBeforeUnmount(() => { for (const [type, fn] of on) removeEventListener(type, f
       <input ref="folderPicker" type="file" webkitdirectory hidden @change="onPick">
     </header>
 
-    <main class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[45dvh_auto_minmax(0,1fr)] md:grid-cols-[360px_minmax(0,1fr)_280px] md:grid-rows-1">
-      <StagePanel ref="panel" class="md:col-start-2 md:row-start-1" :stage="stage" :name="name" :path="path"
+    <main class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[45dvh_auto_minmax(0,1fr)] low:grid-cols-[minmax(0,1fr)_minmax(0,20rem)] low:grid-rows-[auto_minmax(0,1fr)] wide:grid-cols-[360px_minmax(0,1fr)_280px] wide:grid-rows-1">
+      <StagePanel ref="panel" class="low:row-span-2 wide:col-start-2 wide:row-start-1" :stage="stage" :name="name" :path="path"
                   :local="list === 'local'" :notice="notice" :can-look-up="list === 'local' && !lookUp"
                   :variant="current ? current.group.models.indexOf(current.model) : 0"
                   :variants="current?.group.models.length ?? 0" @copy="copy" @copy-link="copyLink" @variant="setVariant"
                   @retry="again" @add-files="picker?.click()" @open-files="picker?.click()" @look-up="setLookUp" />
 
-      <div class="flex border-y border-line bg-panel md:hidden" role="group" aria-label="Panel">
+      <div class="flex border-y border-line bg-panel low:border-t-0 low:border-l wide:hidden" role="group" aria-label="Panel">
         <button v-for="t in (['models', 'animations', 'view'] as const)" :key="t" type="button"
                 class="h-11 flex-1 border-b-2 capitalize" :class="tab === t ? 'border-link' : 'border-transparent text-muted'"
                 :aria-pressed="tab === t" @click="tab = t">{{ t }}</button>
       </div>
 
-      <aside class="flex min-h-0 flex-col border-line bg-panel md:col-start-1 md:row-start-1 md:border-r"
-             :class="tab === 'models' ? '' : 'max-md:hidden'" aria-label="Models">
-        <div v-if="localCount" class="flex border-b border-line" role="group" aria-label="List">
+      <aside class="flex min-h-0 flex-col border-line bg-panel low:border-l wide:col-start-1 wide:row-start-1 wide:border-r"
+             :class="tab === 'models' ? '' : 'narrow:hidden'" aria-label="Models">
+        <div v-if="localCount || list === 'local'" class="flex border-b border-line" role="group" aria-label="List">
           <button v-for="t in (['game', 'local'] as const)" :key="t" type="button" class="h-10 flex-1 border-b-2"
                   :class="list === t ? 'border-link' : 'border-transparent text-muted'" :aria-pressed="list === t"
-                  @click="showList(t)">{{ t === 'game' ? 'Game models' : `Your files (${localCount})` }}</button>
+                  @click="showList(t)">{{ t === 'game' ? 'Game models' : `Your files${localCount ? ` (${localCount})` : ''}` }}</button>
         </div>
         <template v-if="list === 'local'">
           <div class="flex items-center gap-3 border-b border-line p-3 text-[13px] text-muted">
@@ -396,7 +399,7 @@ onBeforeUnmount(() => { for (const [type, fn] of on) removeEventListener(type, f
           </div>
           <ModelList v-if="localGroups.length" :groups="localGroups" :selected="current?.group.id ?? ''" label="Your files"
                      @select="(g) => openLocal({ group: g, model: g.models[0]! })" @leave="panel?.focus()" />
-          <p v-else class="p-4">No .m3 model in these files.</p>
+          <p v-else class="p-4">No files open.</p>
         </template>
         <div v-else-if="listState === 'loading'" class="space-y-3 p-4" role="status">
           <p class="text-muted">Loading model list…</p>
@@ -410,11 +413,11 @@ onBeforeUnmount(() => { for (const [type, fn] of on) removeEventListener(type, f
                       @filter="setFilter" @select="pick" @leave="panel?.focus()" />
       </aside>
 
-      <aside class="flex min-h-0 flex-col border-line bg-panel md:col-start-3 md:row-start-1 md:border-l"
-             :class="tab === 'models' ? 'max-md:hidden' : ''" aria-label="Animations and appearance">
-        <AnimationList :class="tab === 'animations' ? '' : 'max-md:hidden'" :names="s.sequences" :current="s.sequence"
+      <aside class="flex min-h-0 flex-col border-line bg-panel low:border-l wide:col-start-3 wide:row-start-1 wide:border-l"
+             :class="tab === 'models' ? 'narrow:hidden' : ''" aria-label="Animations and appearance">
+        <AnimationList :class="tab === 'animations' ? '' : 'narrow:hidden'" :names="s.sequences" :current="s.sequence"
                        :empty="noAnimations" @play="play" @copy="copy" />
-        <LookPanel :class="tab === 'view' ? '' : 'max-md:hidden'" :stage="stage" @team="setTeam" />
+        <LookPanel :class="tab === 'view' ? '' : 'narrow:hidden'" :stage="stage" @team="setTeam" />
       </aside>
     </main>
 
